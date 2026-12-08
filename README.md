@@ -32,19 +32,19 @@ When four or more consecutive directory links target the same destination, Paral
 
 Most of the runtime speed comes from `src/usvfs_dll/fast_runtime.h`, `src/usvfs_dll/hookcallcontext.cpp`, and the hooks in `ntdll.cpp`, `kernel32.cpp`, and `directory_scan.cpp`.
 
-First, the hook re-entrancy stack is now a 32-bit bitmask in an explicit Win32 `TlsAlloc()` slot that preserves `GetLastError()`. Unlike C++ `thread_local`, a Win32 TLS slot works safely on threads that already existed before injection.
+First, the hook re-entrancy stack is now a 32-bit bitmask in an explicit Win32 `TlsAlloc()` slot that preserves `GetLastError()`. Unlike C++ `thread_local`, a Win32 TLS slot works safely on threads that already existed before injection. `HookContext::readAccess` uses a shared Windows `SRWLOCK` with per-thread TLS re-entrancy tracking instead of an exclusive mutex, so concurrent file hooks across game and engine worker threads no longer serialize on each other.
 
-Second, read-only `NtOpenFile`, `NtCreateFile`, `NtQueryAttributesFile`, and `NtQueryFullAttributesFile` calls hit a zero-allocation stack path. A mapped-root filter skips shared-memory lookups for paths outside every mapped subtree, and `PhysicalRootCache` snapshots mapped destination roots so probes for missing loose files return `NOT_FOUND` without a kernel call. Any root containing a reparse point or junction is skipped automatically so tools like RootBuilder keep working.
+Second, read-only `NtOpenFile`, `NtCreateFile`, `NtQueryAttributesFile`, and `NtQueryFullAttributesFile` calls hit a zero-allocation stack path. A lock-free atomic `VfsRootFilter` skips shared-memory lookups for paths outside every mapped subtree, and `PhysicalRootCache` snapshots mapped destination roots so probes for missing loose files and virtual-only directories return `NOT_FOUND` or redirect directly without extra kernel calls. Any root containing a reparse point or junction is skipped automatically so tools like RootBuilder keep working, and bounded auto-rescanning refreshes tiny physical roots cleanly if another process creates or deletes a file inside them.
 
-Third, `GetFileAttributesW`, `GetFileAttributesExW`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and `NtQueryDirectoryFile` read file sizes, timestamps, and attributes straight from `CachedFileStat` while nothing has mutated the VFS. Writes, moves, copies, attribute changes, and deletions bump cross-process epochs in shared memory. Direct physical writes into a mapped mod folder, the pattern used by BodySlide or Synthesis, are caught by `MappedSourceRootFilter` and bump `physicalWriteStatEpoch` so every hooked process falls back to OS stat calls.
+Third, `GetFileAttributesW`, `GetFileAttributesExW`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and `NtQueryDirectoryFile` read file sizes, timestamps, and attributes straight from `CachedFileStat` while nothing has mutated the VFS, including synthesized `.` and `..` entries for purely virtual directories. `StatDirtyCache` uses a lock-free 2,048-bit basename Bloom filter to skip hash-set lookups on clean files. Writes, moves, copies, attribute changes, and deletions invalidate matching entries across processes via shared-memory epochs. Direct physical writes into a mapped mod folder, the pattern used by BodySlide or Synthesis, are caught by a UTF-8 `MappedSourceRootFilter` that invalidates the matching shared-memory nodes in place instead of turning off `CachedFileStat` for the whole VFS.
 
-Finally, `FastIniCache` caches absolute drive-letter `GetPrivateProfileStringA` and `GetPrivateProfileStringW` reads using exact Win32 parsing quirks, including first-section-wins and first-key-wins rules, and clears across processes via `iniEpoch` on any file mutation.
+Finally, `FastIniCache` caches `GetPrivateProfileStringA` and `GetPrivateProfileStringW` reads for both absolute and relative paths (including UTF-8 BOM files) using exact Win32 parsing quirks, including first-section-wins and first-key-wins rules, with per-file local eviction and cross-process `iniEpoch` invalidation on INI writes.
 
 ### Optional MO2 2.5.2 and launch accelerators
 
 When built with `-DUSVFS_ENABLE_MO2_252_ACCEL=ON`, `src/usvfs_dll/mo2_252_accel.cpp` targets a few stubborn bottlenecks outside USVFS itself. I am not crazy about runtime binary patches in general, so every patch here checks exact PE `TimeDateStamp`, `SizeOfImage`, and prologue bytes before touching anything, pins the DLL in memory, switches its trampoline to `PAGE_EXECUTE_READ`, and runs live parity checks that disable the optimization on any mismatch.
 
-On `ModOrganizer.exe` 2.5.2, timestamp `0x66af392b` and image size `0x4d0000`, it fixes three startup stalls. `Mo2PollYield` replaces the 1 ms `sleep_for` spin-poll in `DirectoryRefresher` with `SwitchToThread` and a short `NtDelayExecution` wait. `Mo2FastMeta` scans `meta.ini` files in parallel at startup for both `[INI Tweaks]` and Qt6-escaped `[INI%20Tweaks]` so mods without tweaks skip repeated `QSettings` opens. `PreScan` and `Mo2FastDirRefresh` scan mod folders once in the background and replay that tree into MO2's first refresh pass, then reuse it for linking only if it is under 15 seconds old, has zero parity mismatches, and every mod folder's `LastWriteTime` is unchanged.
+On `ModOrganizer.exe` 2.5.2, timestamp `0x66af392b` and image size `0x4d0000`, it fixes four startup stalls. `Mo2PollYield` replaces the 1 ms `sleep_for` spin-poll in `DirectoryRefresher` with `SwitchToThread` and a short `NtDelayExecution` wait. `Mo2FastMeta` scans `meta.ini` files in parallel at startup for both `[INI Tweaks]` and Qt6-escaped `[INI%20Tweaks]` so mods without tweaks skip repeated `QSettings` opens. `PreScan` and `Mo2FastDirRefresh` scan mod folders once in the background and replay that tree into MO2's first refresh pass, then reuse it for linking only if it is under 15 seconds old, has zero parity mismatches, and every mod folder's `LastWriteTime` is unchanged. `Mo2FastVersion` hooks `uibase.dll` `MOBase::VersionInfo::parse` (timestamp `0x66af3880`, image size `0x10a000`) to parse plain dotted version strings directly without regex overhead, falling back to the original parser on complex formats and checking live parity.
 
 On `SkyrimSE.exe`, `ReShadePebFastCheck` checks ReShade `dxgi.dll` at timestamp `0x66e5a620` and image size `0x493000` by inspecting the PEB loader list instead of repeating full-path checks on every DLL load, falling back on non-ASCII names, 8.3 short names, or `..` segments. `SkseDllPrefetch` warms SKSE plugin DLLs, plugin configs, `Skyrim - Shaders.bsa` resolved through the VFS, and `enbcache` on background threads.
 
@@ -61,6 +61,8 @@ Measured with warm OS cache against stock USVFS 0.5.6.1 on Windows 11 26300.
 | Nolvus offline 3,792-mod VFS link | 11 to 14 s | 0.90 s | Exact dump match, 569,628 lines, 102,965,095 bytes, SHA-256 `2a888662da44c6c5431eeb6e07a8f11ef0a024a3767a353eafdbbfdb85fc930c` |
 | Nolvus MO2 startup and VFS link, warm | 22.1 to 24.5 s | 5.8 to 6.5 s | Measured on MO2 2.5.2 with `USVFS_ENABLE_MO2_252_ACCEL=ON` |
 | Pure USVFS CPU inside `SkyrimSE.exe` | 6 to 8 s | 0.75 to 0.97 s | 10 ms stack sampler across full Nolvus launch to main menu |
+
+In v1.1.0, measured back-to-back against v1.0.0 on LoreRim 5.0.4.3 (MO2 2.5.2, `log_level=1`), total `usvfs_x64.dll` busy time across `SkyrimSE.exe` dropped from 12.25 s to 10.05 s (`hook_NtCreateFile` 3.15 s to 2.51 s, `hook_FindFirstFileExW` 1.85 s to 1.07 s, `hook_GetFileAttributesExW` 0.79 s to 0.10 s, OAR directory cache 3.02 s to 2.44 s), and `Mo2FastVersion` cut another ~0.5 s from MO2 startup (`mo2_game_plugin` to RootBuilder).
 
 ## Installation and rollback
 
@@ -85,6 +87,7 @@ Set any of these to `1` to turn off a single optimization without uninstalling.
 | `USVFS_NO_MO2_POLL_YIELD=1` | Disables the MO2 2.5.2 1 ms spin-poll patch |
 | `USVFS_NO_MO2_FAST_META=1` | Disables parallel `meta.ini` and INI-tweak skipping |
 | `USVFS_NO_MO2_FAST_DIR=1` | Disables startup `DirectoryRefresher` replay |
+| `USVFS_NO_MO2_FAST_VERSION=1` | Disables fast `uibase.dll` `VersionInfo::parse` |
 | `USVFS_NO_MO2_PRESCAN=1` | Disables background mod pre-scanning |
 | `USVFS_NO_RESHADE_FASTCHECK=1` | Disables ReShade PEB fast check |
 | `USVFS_NO_SKSE_PREFETCH=1` | Disables SkyrimSE SKSE DLL and config prefetch |

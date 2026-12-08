@@ -58,6 +58,12 @@ Replaces `PreScan` and `Mo2FastDirRefresh` at `ModOrganizer.exe+0x9F820`.
 
 Right now MO2 walks every enabled mod folder once in `DirectoryRefresher` to build its `DirectoryEntry` tree, then throws that work away when launching a program so USVFS has to walk all 3,792 folders a second time. Adding an optional batch-link API in USVFS that accepts an already-refreshed tree from MO2, paired with a directory-change watcher token so modified mods rescan cleanly, avoids the duplicate disk walk without any pre-scan staleness window.
 
+### 4. Fast path for dotted version strings in `uibase!VersionInfo::parse`
+
+Replaces `Mo2FastVersion` in `uibase.dll`.
+
+MO2 parses tens of thousands of mod and plugin version strings on startup via `QRegularExpression` inside `MOBase::VersionInfo::parse`. Handling simple dotted numeric versions (like `1.2.3` or `1.0.0.4`) with a small manual scan before falling back to the regex saves ~0.5 s on a ~4,000-mod list.
+
 ## What should stay out of MO2 and USVFS
 
 `ReShadePebFastCheck` belongs as a fix in [crosire/reshade](https://github.com/crosire/reshade) so ReShade checks loaded modules directly without repeated path normalization on every DLL load. `SkseDllPrefetch` is Skyrim SE specific I/O warm-up and belongs in an SKSE plugin or launcher helper, not in a general virtual filesystem library.
