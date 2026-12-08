@@ -153,6 +153,15 @@ public:
     return m_TreeMeta->tree.get();
   }
 
+  bool isOutdated() const noexcept { return m_TreeMeta && m_TreeMeta->outdated; }
+
+  void ensureCurrent()
+  {
+    if (m_TreeMeta && m_TreeMeta->outdated) {
+      reassign();
+    }
+  }
+
   const TreeT* operator->() const { return get(); }
 
   /**

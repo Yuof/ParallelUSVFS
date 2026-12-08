@@ -39,6 +39,52 @@ namespace ush = usvfs::shared;
 HookContext* HookContext::s_Instance = nullptr;
 std::atomic<std::uint64_t> HookContext::s_Generation{0};
 
+namespace
+{
+// Per-thread HookContext lock state packed into a Win32 TLS slot (safe on all threads
+// without implicit C++ thread_local loader-lock initialization).
+// Layout (fits in 32-bit uintptr_t for both x86 and x64):
+//   bits  0..14: readDepth  (0..32767)
+//   bits 15..29: writeDepth (0..32767)
+//   bit  30    : heldShmRead (1 if this thread acquired m_Tree.lockShared())
+constexpr std::uintptr_t kReadMask     = 0x7FFFu;
+constexpr unsigned kWriteShift         = 15u;
+constexpr std::uintptr_t kWriteMask    = 0x7FFFu;
+constexpr std::uintptr_t kHeldShmRead  = static_cast<std::uintptr_t>(1u) << 30;
+
+const DWORD g_hookCtxLockTls = ::TlsAlloc();
+
+inline std::uintptr_t getLockState() noexcept
+{
+  if (g_hookCtxLockTls == TLS_OUT_OF_INDEXES) {
+    return 0;
+  }
+  const DWORD err = ::GetLastError();
+  const auto val =
+      reinterpret_cast<std::uintptr_t>(::TlsGetValue(g_hookCtxLockTls));
+  ::SetLastError(err);
+  return val;
+}
+
+inline void setLockState(std::uintptr_t state) noexcept
+{
+  if (g_hookCtxLockTls == TLS_OUT_OF_INDEXES) {
+    return;
+  }
+  const DWORD err = ::GetLastError();
+  ::TlsSetValue(g_hookCtxLockTls, reinterpret_cast<LPVOID>(state));
+  ::SetLastError(err);
+}
+
+inline std::uintptr_t packLockState(std::uint32_t readDepth, std::uint32_t writeDepth,
+                                    bool heldShmRead) noexcept
+{
+  return (static_cast<std::uintptr_t>(readDepth) & kReadMask) |
+         ((static_cast<std::uintptr_t>(writeDepth) & kWriteMask) << kWriteShift) |
+         (heldShmRead ? kHeldShmRead : 0);
+}
+}  // namespace
+
 void printBuffer(const char* buffer, size_t size)
 {
   static const int bufferSize = 16 * 3;
@@ -135,8 +181,40 @@ HookContext::ConstPtr HookContext::readAccess(const char*)
 {
   BOOST_ASSERT(s_Instance != nullptr);
 
-  s_Instance->m_Mutex.wait(200);
-  s_Instance->m_Tree.enterRead(100);
+  const std::uintptr_t st    = getLockState();
+  const std::uint32_t rDepth = static_cast<std::uint32_t>(st & kReadMask);
+  const std::uint32_t wDepth =
+      static_cast<std::uint32_t>((st >> kWriteShift) & kWriteMask);
+  const bool heldShmRead = (st & kHeldShmRead) != 0;
+
+  if (wDepth > 0 || rDepth > 0) {
+    setLockState(packLockState(rDepth + 1, wDepth, heldShmRead));
+    return ConstPtr(s_Instance, unlockShared);
+  }
+
+  // Outer read acquisition: take shared SRWLOCK + cross-process SHM shared lock.
+  // If another process marked either tree outdated, temporarily take exclusive SRWLOCK
+  // to run ensureCurrent() safely without racing with other readers.
+  bool gotShmRead = false;
+  for (;;) {
+    ::AcquireSRWLockShared(&s_Instance->m_Lock);
+    gotShmRead = s_Instance->m_Tree.lockShared(100);
+    if (!s_Instance->m_Tree.isOutdated() && !s_Instance->m_InverseTree.isOutdated()) {
+      break;
+    }
+    if (gotShmRead) {
+      s_Instance->m_Tree.unlockShared();
+      gotShmRead = false;
+    }
+    ::ReleaseSRWLockShared(&s_Instance->m_Lock);
+
+    ::AcquireSRWLockExclusive(&s_Instance->m_Lock);
+    s_Instance->m_Tree.ensureCurrent();
+    s_Instance->m_InverseTree.ensureCurrent();
+    ::ReleaseSRWLockExclusive(&s_Instance->m_Lock);
+  }
+
+  setLockState(packLockState(1, 0, gotShmRead));
   return ConstPtr(s_Instance, unlockShared);
 }
 
@@ -144,8 +222,30 @@ HookContext::Ptr HookContext::writeAccess(const char*)
 {
   BOOST_ASSERT(s_Instance != nullptr);
 
-  s_Instance->m_Mutex.wait(200);
+  const std::uintptr_t st    = getLockState();
+  const std::uint32_t rDepth = static_cast<std::uint32_t>(st & kReadMask);
+  const std::uint32_t wDepth =
+      static_cast<std::uint32_t>((st >> kWriteShift) & kWriteMask);
+  const bool heldShmRead = (st & kHeldShmRead) != 0;
+
+  if (wDepth > 0) {
+    setLockState(packLockState(rDepth, wDepth + 1, heldShmRead));
+    return Ptr(s_Instance, unlock);
+  }
+
+  if (rDepth > 0) {
+    // Re-entrant upgrade from read -> write on the same thread: release shared first.
+    if (heldShmRead) {
+      s_Instance->m_Tree.unlockShared();
+    }
+    ::ReleaseSRWLockShared(&s_Instance->m_Lock);
+  }
+
+  ::AcquireSRWLockExclusive(&s_Instance->m_Lock);
   s_Instance->m_Tree.enterWrite(100);
+  s_Instance->m_Tree.ensureCurrent();
+  s_Instance->m_InverseTree.ensureCurrent();
+  setLockState(packLockState(rDepth, 1, false));
   return Ptr(s_Instance, unlock);
 }
 
@@ -315,14 +415,64 @@ std::vector<std::future<int>>& HookContext::delayed()
 
 void HookContext::unlock(HookContext* instance)
 {
+  const std::uintptr_t st    = getLockState();
+  const std::uint32_t rDepth = static_cast<std::uint32_t>(st & kReadMask);
+  const std::uint32_t wDepth =
+      static_cast<std::uint32_t>((st >> kWriteShift) & kWriteMask);
+
+  if (wDepth > 1) {
+    setLockState(packLockState(rDepth, wDepth - 1, false));
+    return;
+  }
+
   instance->m_Tree.leaveWrite(100);
-  instance->m_Mutex.signal();
+  ::ReleaseSRWLockExclusive(&instance->m_Lock);
+
+  if (rDepth > 0) {
+    // Restore shared lock for outer readAccess scopes on this thread.
+    bool gotShmRead = false;
+    for (;;) {
+      ::AcquireSRWLockShared(&instance->m_Lock);
+      gotShmRead = instance->m_Tree.lockShared(100);
+      if (!instance->m_Tree.isOutdated() && !instance->m_InverseTree.isOutdated()) {
+        break;
+      }
+      if (gotShmRead) {
+        instance->m_Tree.unlockShared();
+        gotShmRead = false;
+      }
+      ::ReleaseSRWLockShared(&instance->m_Lock);
+
+      ::AcquireSRWLockExclusive(&instance->m_Lock);
+      instance->m_Tree.ensureCurrent();
+      instance->m_InverseTree.ensureCurrent();
+      ::ReleaseSRWLockExclusive(&instance->m_Lock);
+    }
+    setLockState(packLockState(rDepth, 0, gotShmRead));
+  } else {
+    setLockState(0);
+  }
 }
 
 void HookContext::unlockShared(const HookContext* instance)
 {
-  instance->m_Tree.leaveRead();
-  instance->m_Mutex.signal();
+  const std::uintptr_t st    = getLockState();
+  const std::uint32_t rDepth = static_cast<std::uint32_t>(st & kReadMask);
+  const std::uint32_t wDepth =
+      static_cast<std::uint32_t>((st >> kWriteShift) & kWriteMask);
+  const bool heldShmRead = (st & kHeldShmRead) != 0;
+
+  const std::uint32_t nextR = (rDepth > 0) ? (rDepth - 1) : 0;
+  if (wDepth > 0 || nextR > 0) {
+    setLockState(packLockState(nextR, wDepth, heldShmRead));
+    return;
+  }
+
+  setLockState(0);
+  if (heldShmRead) {
+    instance->m_Tree.unlockShared();
+  }
+  ::ReleaseSRWLockShared(&instance->m_Lock);
 }
 
 // deprecated

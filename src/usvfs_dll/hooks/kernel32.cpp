@@ -396,7 +396,19 @@ BOOL WINAPI usvfs::hook_GetFileAttributesExW(LPCWSTR lpFileName,
   RerouteW reroute;
   {
     auto ctx = READ_CONTEXT();
-    reroute  = RerouteW::create(ctx, callContext, lpFileName);
+    if (!isFastRuntimeDisabled() && k32DeleteTracker.empty()) {
+      const auto structEpoch = ctx->redirectionTable().structureEpoch();
+      const auto* rootSnap =
+          VfsRootFilter::instance().ensureInitialized(ctx, structEpoch);
+      if (!VfsRootFilter::instance().couldMatchWin32PathW(lpFileName, rootSnap)) {
+        ctx.reset();
+        PRE_REALCALL
+        res = ::GetFileAttributesExW(lpFileName, fInfoLevelId, lpFileInformation);
+        POST_REALCALL
+        return res;
+      }
+    }
+    reroute = RerouteW::create(ctx, callContext, lpFileName);
     if (!reroute.wasRerouted() && !reroute.realPathUtf8().empty()) {
       bool parentPhys = false;
       if (PhysicalRootCache::instance().isKnownAbsent(ctx, reroute.realPathUtf8(),
@@ -522,7 +534,19 @@ DWORD WINAPI usvfs::hook_GetFileAttributesW(LPCWSTR lpFileName)
   RerouteW reroute;
   {
     auto ctx = READ_CONTEXT();
-    reroute  = RerouteW::create(ctx, callContext, lpFileName);
+    if (!isFastRuntimeDisabled() && k32DeleteTracker.empty()) {
+      const auto structEpoch = ctx->redirectionTable().structureEpoch();
+      const auto* rootSnap =
+          VfsRootFilter::instance().ensureInitialized(ctx, structEpoch);
+      if (!VfsRootFilter::instance().couldMatchWin32PathW(lpFileName, rootSnap)) {
+        ctx.reset();
+        PRE_REALCALL
+        res = ::GetFileAttributesW(lpFileName);
+        POST_REALCALL
+        return res;
+      }
+    }
+    reroute = RerouteW::create(ctx, callContext, lpFileName);
     if (!reroute.wasRerouted() && !reroute.realPathUtf8().empty()) {
       bool parentPhys = false;
       if (PhysicalRootCache::instance().isKnownAbsent(ctx, reroute.realPathUtf8(),
@@ -777,7 +801,7 @@ BOOL WINAPI usvfs::hook_MoveFileW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFileN
       }
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        false, true);
+                        writeReroute.wasRerouted(), true);
       if (lpNewFileName) {
         StatDirtyCache::instance().markDirtyW(lpNewFileName);
       }
@@ -916,7 +940,7 @@ BOOL WINAPI usvfs::hook_MoveFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFil
       }
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        false, true);
+                        writeReroute.wasRerouted(), true);
       if (lpNewFileName) {
         StatDirtyCache::instance().markDirtyW(lpNewFileName);
       }
@@ -1074,7 +1098,7 @@ BOOL WINAPI usvfs::hook_MoveFileWithProgressW(LPCWSTR lpExistingFileName,
       }
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        false, true);
+                        writeReroute.wasRerouted(), true);
       if (lpNewFileName) {
         StatDirtyCache::instance().markDirtyW(lpNewFileName);
       }
@@ -1135,7 +1159,7 @@ BOOL WINAPI usvfs::hook_CopyFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFil
     if (res) {
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        false, true);
+                        writeReroute.wasRerouted(), true);
       if (lpNewFileName) {
         StatDirtyCache::instance().markDirtyW(lpNewFileName);
       }
@@ -1665,7 +1689,7 @@ HRESULT WINAPI usvfs::hook_CopyFile2(PCWSTR pwszExistingFileName,
     if (SUCCEEDED(res)) {
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        false, true);
+                        writeReroute.wasRerouted(), true);
       if (pwszNewFileName) {
         StatDirtyCache::instance().markDirtyW(pwszNewFileName);
       }
@@ -1702,25 +1726,38 @@ DWORD WINAPI usvfs::hook_GetPrivateProfileStringA(LPCSTR lpAppName, LPCSTR lpKey
     return res;
   }
 
-  if (FastIniCache::isAbsDrivePathA(lpFileName) && lpAppName && lpKeyName &&
+  if (FastIniCache::hasPathSeparatorA(lpFileName) && lpAppName && lpKeyName &&
       lpReturnedString && nSize > 0 && !isFastRuntimeDisabled()) {
     const std::wstring fileW = ush::string_cast<std::wstring>(lpFileName);
-    std::wstring reroutedW;
-    {
-      auto ctx = READ_CONTEXT();
-      FastIniCache::instance().syncEpoch(HookContext::generation(),
-                                         ctx->redirectionTable().iniEpoch());
-      if (!FastIniCache::instance().lookupReroute(fileW, reroutedW)) {
-        RerouteW reroute = RerouteW::create(ctx, callContext, fileW.c_str());
-        reroutedW        = reroute.fileName() ? reroute.fileName() : fileW;
-        FastIniCache::instance().storeReroute(fileW, reroutedW);
+    std::wstring cacheKeyW;
+    if (FastIniCache::isAbsDrivePathW(fileW.c_str())) {
+      cacheKeyW = fileW;
+    } else {
+      WCHAR fullBuf[MAX_PATH * 4]{};
+      const DWORD nFull = ::GetFullPathNameW(
+          fileW.c_str(), static_cast<DWORD>(std::size(fullBuf)), fullBuf, nullptr);
+      if (nFull > 0 && nFull < std::size(fullBuf)) {
+        cacheKeyW.assign(fullBuf, nFull);
       }
     }
-    DWORD cachedLen = 0;
-    if (FastIniCache::instance().queryA(reroutedW, lpAppName, lpKeyName, lpDefault,
-                                        lpReturnedString, nSize, cachedLen)) {
-      callContext.updateLastError();
-      return cachedLen;
+    if (!cacheKeyW.empty()) {
+      std::wstring reroutedW;
+      {
+        auto ctx = READ_CONTEXT();
+        FastIniCache::instance().syncEpoch(HookContext::generation(),
+                                           ctx->redirectionTable().iniEpoch());
+        if (!FastIniCache::instance().lookupReroute(cacheKeyW, reroutedW)) {
+          RerouteW reroute = RerouteW::create(ctx, callContext, cacheKeyW.c_str());
+          reroutedW        = reroute.fileName() ? reroute.fileName() : cacheKeyW;
+          FastIniCache::instance().storeReroute(cacheKeyW, reroutedW);
+        }
+      }
+      DWORD cachedLen = 0;
+      if (FastIniCache::instance().queryA(reroutedW, lpAppName, lpKeyName, lpDefault,
+                                          lpReturnedString, nSize, cachedLen)) {
+        callContext.updateLastError();
+        return cachedLen;
+      }
     }
   }
 
@@ -1764,25 +1801,37 @@ DWORD WINAPI usvfs::hook_GetPrivateProfileStringW(LPCWSTR lpAppName, LPCWSTR lpK
     return res;
   }
 
-  if (FastIniCache::isAbsDrivePathW(lpFileName) && lpAppName && lpKeyName &&
+  if (FastIniCache::hasPathSeparatorW(lpFileName) && lpAppName && lpKeyName &&
       lpReturnedString && nSize > 0 && !isFastRuntimeDisabled()) {
-    const std::wstring fileW(lpFileName);
-    std::wstring reroutedW;
-    {
-      auto ctx = READ_CONTEXT();
-      FastIniCache::instance().syncEpoch(HookContext::generation(),
-                                         ctx->redirectionTable().iniEpoch());
-      if (!FastIniCache::instance().lookupReroute(fileW, reroutedW)) {
-        RerouteW reroute = RerouteW::create(ctx, callContext, lpFileName);
-        reroutedW        = reroute.fileName() ? reroute.fileName() : fileW;
-        FastIniCache::instance().storeReroute(fileW, reroutedW);
+    std::wstring cacheKeyW;
+    if (FastIniCache::isAbsDrivePathW(lpFileName)) {
+      cacheKeyW.assign(lpFileName);
+    } else {
+      WCHAR fullBuf[MAX_PATH * 4]{};
+      const DWORD nFull = ::GetFullPathNameW(
+          lpFileName, static_cast<DWORD>(std::size(fullBuf)), fullBuf, nullptr);
+      if (nFull > 0 && nFull < std::size(fullBuf)) {
+        cacheKeyW.assign(fullBuf, nFull);
       }
     }
-    DWORD cachedLen = 0;
-    if (FastIniCache::instance().queryW(reroutedW, lpAppName, lpKeyName, lpDefault,
-                                        lpReturnedString, nSize, cachedLen)) {
-      callContext.updateLastError();
-      return cachedLen;
+    if (!cacheKeyW.empty()) {
+      std::wstring reroutedW;
+      {
+        auto ctx = READ_CONTEXT();
+        FastIniCache::instance().syncEpoch(HookContext::generation(),
+                                           ctx->redirectionTable().iniEpoch());
+        if (!FastIniCache::instance().lookupReroute(cacheKeyW, reroutedW)) {
+          RerouteW reroute = RerouteW::create(ctx, callContext, cacheKeyW.c_str());
+          reroutedW        = reroute.fileName() ? reroute.fileName() : cacheKeyW;
+          FastIniCache::instance().storeReroute(cacheKeyW, reroutedW);
+        }
+      }
+      DWORD cachedLen = 0;
+      if (FastIniCache::instance().queryW(reroutedW, lpAppName, lpKeyName, lpDefault,
+                                          lpReturnedString, nSize, cachedLen)) {
+        callContext.updateLastError();
+        return cachedLen;
+      }
     }
   }
 
@@ -1911,7 +1960,7 @@ BOOL WINAPI usvfs::hook_WritePrivateProfileStringA(LPCSTR lpAppName, LPCSTR lpKe
     if (res) {
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), reroute.realPathUtf8(), reroute.fileName(),
-                        reroute.wasRerouted(), true);
+                        reroute.wasRerouted(), true, true);
     }
 
     if (reroute.wasRerouted() || reroute.changedError())
@@ -1959,7 +2008,7 @@ BOOL WINAPI usvfs::hook_WritePrivateProfileStringW(LPCWSTR lpAppName, LPCWSTR lp
     if (res) {
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), reroute.realPathUtf8(), reroute.fileName(),
-                        reroute.wasRerouted(), true);
+                        reroute.wasRerouted(), true, true);
     }
 
     if (reroute.wasRerouted() || reroute.changedError())

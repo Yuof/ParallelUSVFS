@@ -264,6 +264,114 @@ struct RegularSource
 // directory index, as they make them up rather than store them
 constexpr std::array<std::wstring_view, 2> DOT_ENTRIES{L".", L".."};
 
+inline bool canSynthesizeDirInfo(FILE_INFORMATION_CLASS cls) noexcept
+{
+  return cls == FileDirectoryInformation || cls == FileFullDirectoryInformation ||
+         cls == FileBothDirectoryInformation || cls == FileNamesInformation;
+}
+
+inline void synthesizeDirHeader(FILE_INFORMATION_CLASS cls, const usvfs::CachedFileStat& st,
+                                std::byte* buf) noexcept
+{
+  const bool isDir     = (st.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  const LONGLONG cTime = static_cast<LONGLONG>(st.creationTime);
+  const LONGLONG aTime = static_cast<LONGLONG>(st.lastAccessTime);
+  const LONGLONG wTime = static_cast<LONGLONG>(st.lastWriteTime);
+  const LONGLONG eof   = isDir ? 0 : static_cast<LONGLONG>(st.endOfFile);
+  const LONGLONG alloc =
+      isDir ? 0 : static_cast<LONGLONG>((st.endOfFile + 4095ull) & ~4095ull);
+  switch (cls) {
+  case FileDirectoryInformation: {
+    auto* r                    = reinterpret_cast<FILE_DIRECTORY_INFORMATION*>(buf);
+    r->CreationTime.QuadPart   = cTime;
+    r->LastAccessTime.QuadPart = aTime;
+    r->LastWriteTime.QuadPart  = wTime;
+    r->ChangeTime.QuadPart     = wTime;
+    r->EndOfFile.QuadPart      = eof;
+    r->AllocationSize.QuadPart = alloc;
+    r->FileAttributes          = st.attributes;
+    break;
+  }
+  case FileFullDirectoryInformation: {
+    auto* r                    = reinterpret_cast<FILE_FULL_DIR_INFORMATION*>(buf);
+    r->CreationTime.QuadPart   = cTime;
+    r->LastAccessTime.QuadPart = aTime;
+    r->LastWriteTime.QuadPart  = wTime;
+    r->ChangeTime.QuadPart     = wTime;
+    r->EndOfFile.QuadPart      = eof;
+    r->AllocationSize.QuadPart = alloc;
+    r->FileAttributes          = st.attributes;
+    break;
+  }
+  case FileBothDirectoryInformation: {
+    auto* r                    = reinterpret_cast<FILE_BOTH_DIR_INFORMATION*>(buf);
+    r->CreationTime.QuadPart   = cTime;
+    r->LastAccessTime.QuadPart = aTime;
+    r->LastWriteTime.QuadPart  = wTime;
+    r->ChangeTime.QuadPart     = wTime;
+    r->EndOfFile.QuadPart      = eof;
+    r->AllocationSize.QuadPart = alloc;
+    r->FileAttributes          = st.attributes;
+    break;
+  }
+  case FileNamesInformation:
+  default:
+    break;
+  }
+}
+
+inline std::wstring utf8ToWideFastLocal(std::string_view s)
+{
+  bool allAscii = true;
+  for (char c : s) {
+    if (static_cast<unsigned char>(c) >= 0x80u) {
+      allAscii = false;
+      break;
+    }
+  }
+  if (allAscii) {
+    std::wstring out;
+    out.resize(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+      out[i] = static_cast<wchar_t>(static_cast<unsigned char>(s[i]));
+    }
+    return out;
+  }
+  return ush::string_cast<std::wstring>(std::string(s), ush::CodePage::UTF8);
+}
+
+inline bool isMatchAllPattern(const std::optional<std::wstring>& pattern) noexcept
+{
+  return !pattern || (pattern->size() == 1 && (*pattern)[0] == L'*');
+}
+
+// Computes which of "." and ".." match pattern (0, 1, or 2 entries into outDots).
+inline std::size_t computeMatchingDots(const std::optional<std::wstring>& pattern,
+                                       std::array<std::wstring_view, 2>& outDots)
+{
+  if (isMatchAllPattern(pattern)) {
+    outDots[0] = L".";
+    outDots[1] = L"..";
+    return 2;
+  }
+  const auto length = static_cast<USHORT>(pattern->size() * sizeof(WCHAR));
+  const UNICODE_STRING source{length, length, const_cast<PWSTR>(pattern->data())};
+  std::wstring upcased(pattern->size(), L'\0');
+  UNICODE_STRING expression{length, length, upcased.data()};
+  RtlUpcaseUnicodeString(&expression, &source, FALSE);
+
+  std::size_t count = 0;
+  for (std::wstring_view dot : DOT_ENTRIES) {
+    UNICODE_STRING name{static_cast<USHORT>(dot.size() * sizeof(WCHAR)),
+                        static_cast<USHORT>(dot.size() * sizeof(WCHAR)),
+                        const_cast<PWSTR>(dot.data())};
+    if (RtlIsNameInExpression(&expression, &name, TRUE, nullptr)) {
+      outDots[count++] = dot;
+    }
+  }
+  return count;
+}
+
 // Reads the regular entries of the scanned directory from ntdll and writes those that
 // no virtual entry shadows.
 class RegularEntryReader
@@ -277,10 +385,18 @@ public:
   // restarts the native scan with its first read.
   RegularEntryReader(RegularSource source, std::optional<std::wstring_view> pattern,
                      std::function<CaseInsensitiveNameSet()> gatherShadowedNames,
-                     bool isRestart)
+                     bool isRestart, usvfs::CachedFileStat dirStat = {},
+                     std::string dirRealPathUtf8 = {}, std::uint64_t snapshotEpoch = 0,
+                     std::array<std::wstring_view, 2> synthDots = {L".", L".."},
+                     std::size_t synthDotCount = 2)
       : m_source(std::move(source.handle)),
         m_gatherShadowedNames(std::move(gatherShadowedNames)),
-        m_isRestartPending(isRestart)
+        m_isRestartPending(isRestart),
+        m_dirStat(dirStat),
+        m_dirRealPathUtf8(std::move(dirRealPathUtf8)),
+        m_snapshotEpoch(snapshotEpoch),
+        m_synthDots(synthDots),
+        m_synthDotCount(synthDotCount)
   {
     if (pattern) {
       m_pattern.emplace(pattern->data(), pattern->size());
@@ -295,6 +411,8 @@ public:
   // the partial record of a read, STATUS_NO_MORE_FILES once the entries are done, and
   // the error of a read that fails otherwise.
   NTSTATUS fill(const DirectoryQuery& query, DirectoryOutput& output);
+
+  bool isDone() const noexcept { return areDotsDone(); }
 
 private:
   void appendListedRecords(const DirectoryRecordLayout& layout,
@@ -313,6 +431,13 @@ private:
   // another entry came; nothing for a source of every entry
   std::optional<std::span<const std::wstring_view>> m_pendingDots;
   bool m_isRestartPending;
+  usvfs::CachedFileStat m_dirStat{};
+  std::string m_dirRealPathUtf8;
+  std::uint64_t m_snapshotEpoch = 0;
+  std::array<std::wstring_view, 2> m_synthDots{L".", L".."};
+  std::size_t m_synthDotCount = 2;
+  std::size_t m_synthDotIdx   = 0;
+  bool m_synthActive          = false;
   // where a read goes before its entries are filtered; vector storage is aligned for
   // every record, as operator new aligns to 8 bytes or more
   std::vector<std::byte> m_staging;
@@ -327,6 +452,49 @@ NTSTATUS RegularEntryReader::fill(const DirectoryQuery& query, DirectoryOutput& 
   // queryDirectory forwards the classes that have no layout
   const DirectoryRecordLayout layout =
       findDirectoryRecordLayout(query.informationClass).value();
+
+  // Fast path for purely virtual directories: synthesize "." / ".." directly from the
+  // cached directory stat without making a kernel NtQueryDirectoryFile call.
+  if (m_pendingDots && !m_source.isValid()) {
+    if (m_synthDotCount == 0) {
+      m_pendingDots.emplace();
+      return STATUS_NO_MORE_FILES;
+    }
+    bool canSynthDots = m_synthActive;
+    if (!canSynthDots) {
+      bool epochFresh = true;
+      if (m_snapshotEpoch != 0 && !usvfs::isStatCacheDisabled()) {
+        using usvfs::HookContext;
+        epochFresh =
+            (READ_CONTEXT()->redirectionTable().statDirtyEpoch() == m_snapshotEpoch);
+      }
+      canSynthDots =
+          !usvfs::isStatCacheDisabled() && epochFresh && m_dirStat.isValid() &&
+          (m_dirStat.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+          (m_dirStat.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+          canSynthesizeDirInfo(layout.informationClass) &&
+          (m_dirRealPathUtf8.empty() ||
+           !usvfs::StatDirtyCache::instance().isDirtyUtf8(m_dirRealPathUtf8));
+    }
+    if (canSynthDots) {
+      m_synthActive = true;
+      for (; m_synthDotIdx < m_synthDotCount && !output.isSatisfied(); ++m_synthDotIdx) {
+        alignas(8) std::byte header[128]{};
+        synthesizeDirHeader(layout.informationClass, m_dirStat, header);
+        const DirectoryRecord synthRecord(
+            layout, std::span<const std::byte>(header, layout.fileNameOffset));
+        const bool isWritten =
+            output.appendRenamed(synthRecord, m_synthDots[m_synthDotIdx]);
+        if (!isWritten) {
+          return output.isOverflowed() ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+        }
+      }
+      if (m_synthDotIdx >= m_synthDotCount) {
+        m_pendingDots.emplace();
+      }
+      return output.isEmpty() ? STATUS_NO_MORE_FILES : STATUS_SUCCESS;
+    }
+  }
   const HANDLE source = m_source.isValid() ? m_source.get() : query.handle;
   // As large as the buffer of the query, so that a read returns what a read into that
   // buffer would, and every record it returns fits there too. Reading ahead in larger
@@ -651,8 +819,8 @@ void SourceDirectory::keep(std::wstring fileName, const DirectoryRecord& record)
 // A virtual entry of the scanned directory.
 struct VirtualMatch
 {
-  // full path to where the file/directory actually is
-  std::wstring realPath;
+  // full path to where the file/directory actually is (kept in UTF-8 until needed)
+  std::string realPathUtf8;
   // virtual filename (only filename since it has to be within the searched
   // directory)
   // this is left empty when a folder with all its content is mapped to the
@@ -661,69 +829,13 @@ struct VirtualMatch
   usvfs::CachedFileStat stat{};
 };
 
-inline bool canSynthesizeDirInfo(FILE_INFORMATION_CLASS cls) noexcept
-{
-  return cls == FileDirectoryInformation || cls == FileFullDirectoryInformation ||
-         cls == FileBothDirectoryInformation || cls == FileNamesInformation;
-}
-
-inline void synthesizeDirHeader(FILE_INFORMATION_CLASS cls, const usvfs::CachedFileStat& st,
-                                std::byte* buf) noexcept
-{
-  const bool isDir     = (st.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-  const LONGLONG cTime = static_cast<LONGLONG>(st.creationTime);
-  const LONGLONG aTime = static_cast<LONGLONG>(st.lastAccessTime);
-  const LONGLONG wTime = static_cast<LONGLONG>(st.lastWriteTime);
-  const LONGLONG eof   = isDir ? 0 : static_cast<LONGLONG>(st.endOfFile);
-  const LONGLONG alloc =
-      isDir ? 0 : static_cast<LONGLONG>((st.endOfFile + 4095ull) & ~4095ull);
-  switch (cls) {
-  case FileDirectoryInformation: {
-    auto* r                    = reinterpret_cast<FILE_DIRECTORY_INFORMATION*>(buf);
-    r->CreationTime.QuadPart   = cTime;
-    r->LastAccessTime.QuadPart = aTime;
-    r->LastWriteTime.QuadPart  = wTime;
-    r->ChangeTime.QuadPart     = wTime;
-    r->EndOfFile.QuadPart      = eof;
-    r->AllocationSize.QuadPart = alloc;
-    r->FileAttributes          = st.attributes;
-    break;
-  }
-  case FileFullDirectoryInformation: {
-    auto* r                    = reinterpret_cast<FILE_FULL_DIR_INFORMATION*>(buf);
-    r->CreationTime.QuadPart   = cTime;
-    r->LastAccessTime.QuadPart = aTime;
-    r->LastWriteTime.QuadPart  = wTime;
-    r->ChangeTime.QuadPart     = wTime;
-    r->EndOfFile.QuadPart      = eof;
-    r->AllocationSize.QuadPart = alloc;
-    r->FileAttributes          = st.attributes;
-    break;
-  }
-  case FileBothDirectoryInformation: {
-    auto* r                    = reinterpret_cast<FILE_BOTH_DIR_INFORMATION*>(buf);
-    r->CreationTime.QuadPart   = cTime;
-    r->LastAccessTime.QuadPart = aTime;
-    r->LastWriteTime.QuadPart  = wTime;
-    r->ChangeTime.QuadPart     = wTime;
-    r->EndOfFile.QuadPart      = eof;
-    r->AllocationSize.QuadPart = alloc;
-    r->FileAttributes          = st.attributes;
-    break;
-  }
-  case FileNamesInformation:
-  default:
-    break;
-  }
-}
-
 // Reads each virtual entry from the directory its file or directory lies in, and
 // writes it under its virtual name.
 class VirtualEntryReader
 {
 public:
   VirtualEntryReader() = default;
-  explicit VirtualEntryReader(const std::vector<VirtualMatch>& matches,
+  explicit VirtualEntryReader(std::vector<VirtualMatch>&& matches,
                               std::uint64_t snapshotEpoch = 0);
 
   // Writes the entries left to list, as many as the output takes; the first that does
@@ -749,7 +861,7 @@ private:
   {
     // index into m_sources (SIZE_MAX if deferred until fallback)
     size_t source = static_cast<size_t>(-1);
-    std::wstring realPath;
+    std::string realPathUtf8;
     std::wstring fileName;
     // empty for an entry listed under the name of its file
     std::wstring virtualName;
@@ -761,7 +873,8 @@ private:
     if (entry.source != static_cast<size_t>(-1)) {
       return entry.source;
     }
-    bfs::path fullPath(entry.realPath);
+    const std::wstring realPathW = utf8ToWideFastLocal(entry.realPathUtf8);
+    bfs::path fullPath(realPathW);
     if (fullPath.filename().wstring() == L".") {
       fullPath = fullPath.parent_path();
     }
@@ -788,7 +901,7 @@ private:
   // in the order of the matches, which is the order they are listed in
   std::vector<Entry> m_entries;
   // index of the next entry to try; the ones before it are done
-  size_t m_nextEntry = 0;
+  size_t m_nextEntry            = 0;
   std::uint64_t m_snapshotEpoch = 0;
   // the names of the entries written, so that none is written twice; none while the
   // redirection tree keeps them apart already (see the constructor)
@@ -799,23 +912,24 @@ private:
   std::vector<std::byte> m_staging;
 };
 
-VirtualEntryReader::VirtualEntryReader(const std::vector<VirtualMatch>& matches,
+VirtualEntryReader::VirtualEntryReader(std::vector<VirtualMatch>&& matches,
                                        std::uint64_t snapshotEpoch)
     : m_snapshotEpoch(snapshotEpoch)
 {
   const bool statEnabled = !usvfs::isStatCacheDisabled();
   m_entries.reserve(matches.size());
-  for (const VirtualMatch& match : matches) {
+  for (VirtualMatch& match : matches) {
     if (statEnabled && match.stat.isValid() &&
         (match.stat.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
         !match.virtualName.empty()) {
-      m_entries.push_back(
-          {static_cast<size_t>(-1), match.realPath, {}, match.virtualName, match.stat});
+      m_entries.push_back({static_cast<size_t>(-1), std::move(match.realPathUtf8), {},
+                           std::move(match.virtualName), match.stat});
       continue;
     }
     // the path of a directory mapped with all its content ends with a separator,
     // which leaves "." as its file name
-    bfs::path fullPath(match.realPath);
+    const std::wstring realPathW = utf8ToWideFastLocal(match.realPathUtf8);
+    bfs::path fullPath(realPathW);
     if (fullPath.filename().wstring() == L".") {
       fullPath = fullPath.parent_path();
     }
@@ -831,8 +945,8 @@ VirtualEntryReader::VirtualEntryReader(const std::vector<VirtualMatch>& matches,
     }
     std::wstring fileName = fullPath.filename().wstring();
     m_sources[sourceIndex->second].addFileName(fileName);
-    m_entries.push_back({sourceIndex->second, match.realPath, std::move(fileName),
-                         match.virtualName, match.stat});
+    m_entries.push_back({sourceIndex->second, std::move(match.realPathUtf8),
+                         std::move(fileName), std::move(match.virtualName), match.stat});
   }
 
   // The tree compares the names of its nodes folding the ASCII letters, as
@@ -870,7 +984,7 @@ NTSTATUS VirtualEntryReader::fill(const DirectoryQuery& query, DirectoryOutput& 
     if (canSynth && entry.stat.isValid() &&
         (entry.stat.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
         !entry.virtualName.empty() &&
-        !usvfs::StatDirtyCache::instance().isDirtyW(entry.realPath.c_str())) {
+        !usvfs::StatDirtyCache::instance().isDirtyUtf8(entry.realPathUtf8)) {
       const std::wstring_view name = entry.virtualName;
       if (m_names && m_names->contains(name)) {
         continue;
@@ -1028,6 +1142,8 @@ struct TreeDirectorySnapshot
   };
 
   std::uint64_t statDirtyEpoch = 0;
+  usvfs::CachedFileStat dirStat{};
+  std::string dirLinkTarget;
   std::vector<Child> children;
 };
 
@@ -1045,38 +1161,116 @@ bfs::path treePathOf(const UnicodeString& dirName)
   return bfs::path(dirNameW);
 }
 
+bool tryDirNameToAsciiUtf8Stack(const UnicodeString& dirName, char* outBuf,
+                                std::size_t outCap, std::size_t& outLen) noexcept
+{
+  LPCWSTR p     = static_cast<LPCWSTR>(dirName);
+  std::size_t n = dirName.size();
+  if (!p || n < 3) {
+    return false;
+  }
+  if (n > 4 &&
+      ((p[0] == L'\\' && p[1] == L'?' && p[2] == L'?' && p[3] == L'\\') ||
+       (p[0] == L'\\' && p[1] == L'\\' && p[2] == L'?' && p[3] == L'\\'))) {
+    p += 4;
+    n -= 4;
+  }
+  while (n > 0 && p[n - 1] == L'\0') {
+    --n;
+  }
+  if (n < 3 || p[1] != L':' || (p[2] != L'\\' && p[2] != L'/')) {
+    return false;
+  }
+  std::size_t o = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const wchar_t c = p[i];
+    if (c == 0 || c > 0x7F || c == L'~') {
+      return false;
+    }
+    if (c == L'/' || c == L'\\') {
+      if (o == 0 || outBuf[o - 1] != '\\') {
+        if (o + 1 >= outCap) {
+          return false;
+        }
+        outBuf[o++] = '\\';
+      }
+      continue;
+    }
+    if (c == L'.' && o > 0 && outBuf[o - 1] == '\\') {
+      const wchar_t n1 = (i + 1 < n) ? p[i + 1] : L'\0';
+      const wchar_t n2 = (i + 2 < n) ? p[i + 2] : L'\0';
+      if (n1 == L'\0' || n1 == L'\\' || n1 == L'/') {
+        return false;
+      }
+      if (n1 == L'.' && (n2 == L'\0' || n2 == L'\\' || n2 == L'/')) {
+        return false;
+      }
+    }
+    if (o + 1 >= outCap) {
+      return false;
+    }
+    outBuf[o++] = static_cast<char>(c);
+  }
+  while (o > 3 && outBuf[o - 1] == '\\') {
+    --o;
+  }
+  outBuf[o] = '\0';
+  outLen    = o;
+  return o >= 3;
+}
+
 // Returns whether the redirection tree holds a directory, which takes the hook context.
 bool isInRedirectionTree(const UnicodeString& dirName)
 {
   using usvfs::HookContext;
+  char utf8Buf[1024];
+  std::size_t utf8Len = 0;
+  if (!usvfs::isFastRuntimeDisabled() &&
+      tryDirNameToAsciiUtf8Stack(dirName, utf8Buf, sizeof(utf8Buf), utf8Len)) {
+    return READ_CONTEXT()
+               ->redirectionTable()
+               ->findNodeView(std::string_view(utf8Buf, utf8Len))
+               .get() != nullptr;
+  }
   return READ_CONTEXT()->redirectionTable()->findNode(treePathOf(dirName)).get() !=
          nullptr;
 }
 
 // Copies the children of a directory out of the redirection tree, or returns nothing if
-// the tree does not hold it. Only copies while holding the hook context, which
-// excludes every other hook of the process; converting and matching the names is left
-// to gatherVirtualEntries.
+// the tree does not hold it.
 std::optional<TreeDirectorySnapshot> snapshotTreeDirectory(const UnicodeString& dirName)
 {
-  const bfs::path treePath = treePathOf(dirName);
-
-  // Read access, though for now it takes the same exclusive lock as write access
-  // (see HookContext::readAccess), so that only the shared side is taken once the two
-  // are split. The split has to keep TreeContainer::get() const in mind, which
-  // reassigns the container when another process moved the tree to a new block:
-  // readers sharing the lock must not do that concurrently.
   using usvfs::HookContext;
+  char utf8Buf[1024];
+  std::size_t utf8Len = 0;
+  const bool useFast =
+      !usvfs::isFastRuntimeDisabled() &&
+      tryDirNameToAsciiUtf8Stack(dirName, utf8Buf, sizeof(utf8Buf), utf8Len);
+
+  bfs::path treePath;
+  if (!useFast) {
+    treePath = treePathOf(dirName);
+  }
+
   const HookContext::ConstPtr context = READ_CONTEXT();
-  const auto node                     = context->redirectionTable()->findNode(treePath);
+  const auto node = useFast ? context->redirectionTable()->findNodeView(
+                                  std::string_view(utf8Buf, utf8Len))
+                            : context->redirectionTable()->findNode(treePath);
   if (node.get() == nullptr) {
     return std::nullopt;
   }
   TreeDirectorySnapshot snapshot;
   snapshot.statDirtyEpoch = context->redirectionTable().statDirtyEpoch();
-  snapshot.children.reserve(node->numNodes());
   const bool allowCachedStat = !usvfs::isStatCacheDisabled() &&
                                context->redirectionTable().physicalWriteStatEpoch() == 0;
+  if (allowCachedStat) {
+    node->data().stat.tryRead(snapshot.dirStat);
+  }
+  if (node->data().linkTarget.length() > 0) {
+    snapshot.dirLinkTarget.assign(node->data().linkTarget.c_str(),
+                                  node->data().linkTarget.length());
+  }
+  snapshot.children.reserve(node->numNodes());
   for (auto child = node->filesBegin(); child != node->filesEnd(); ++child) {
     const auto& subNode    = child->second;
     const auto& linkTarget = subNode->data().linkTarget;
@@ -1101,16 +1295,20 @@ std::optional<TreeDirectorySnapshot> snapshotTreeDirectory(const UnicodeString& 
 // Returns the virtual entries of a directory that match a pattern, all of them
 // without one.
 std::vector<VirtualMatch>
-gatherVirtualEntries(const TreeDirectorySnapshot& snapshot,
+gatherVirtualEntries(TreeDirectorySnapshot&& snapshot,
                      const std::optional<std::wstring>& pattern)
 {
   std::vector<VirtualMatch> matches;
+  const bool matchAll = isMatchAllPattern(pattern);
+  if (matchAll) {
+    matches.reserve(snapshot.children.size());
+  }
 
   // RtlIsNameInExpression wants the pattern upcased, as it ignores case; it reads the
   // DOS wildcards as the filesystem does.
   std::optional<std::wstring> upcasedPattern;
   UNICODE_STRING expression{};
-  if (pattern) {
+  if (!matchAll) {
     const auto length = static_cast<USHORT>(pattern->size() * sizeof(WCHAR));
     // only read, though UNICODE_STRING has no const buffer
     const UNICODE_STRING source{length, length, const_cast<PWSTR>(pattern->data())};
@@ -1119,9 +1317,8 @@ gatherVirtualEntries(const TreeDirectorySnapshot& snapshot,
     RtlUpcaseUnicodeString(&expression, &source, FALSE);
   }
 
-  for (const TreeDirectorySnapshot::Child& child : snapshot.children) {
-    std::wstring vName =
-        ush::string_cast<std::wstring>(child.name, ush::CodePage::UTF8);
+  for (TreeDirectorySnapshot::Child& child : snapshot.children) {
+    std::wstring vName = utf8ToWideFastLocal(child.name);
     if (upcasedPattern) {
       UNICODE_STRING name{static_cast<USHORT>(vName.size() * sizeof(WCHAR)),
                           static_cast<USHORT>(vName.size() * sizeof(WCHAR)),
@@ -1131,9 +1328,7 @@ gatherVirtualEntries(const TreeDirectorySnapshot& snapshot,
       }
     }
 
-    matches.push_back(
-        {ush::string_cast<std::wstring>(child.linkTarget, ush::CodePage::UTF8),
-         std::move(vName), child.stat});
+    matches.push_back({std::move(child.linkTarget), std::move(vName), child.stat});
   }
   return matches;
 }
@@ -1256,8 +1451,7 @@ DirectoryScan::DirectoryScan(const DirectoryQuery& query, const DirectoryScan* r
 {
   // the path the caller opened, before the open hook rerouted it
   const UnicodeString virtualPath = ntdllHandleTracker.lookup(query.handle);
-  const std::optional<TreeDirectorySnapshot> snapshot =
-      snapshotTreeDirectory(virtualPath);
+  std::optional<TreeDirectorySnapshot> snapshot = snapshotTreeDirectory(virtualPath);
   // The open hook reroutes only a directory in the tree, so the caller's handle of any
   // other is the physical directory, which has no virtual entries to add. Checked
   // before the handle, so that the scan of such a directory, as most are, makes no
@@ -1275,8 +1469,12 @@ DirectoryScan::DirectoryScan(const DirectoryQuery& query, const DirectoryScan* r
   }
   m_isPassthrough = false;
 
-  RegularSource regularSource = openRegularSource(query.handle, virtualPath);
-  const std::vector<VirtualMatch> matches = gatherVirtualEntries(*snapshot, m_pattern);
+  RegularSource regularSource            = openRegularSource(query.handle, virtualPath);
+  const std::uint64_t snapshotDirtyEpoch = snapshot->statDirtyEpoch;
+  const usvfs::CachedFileStat dirStat    = snapshot->dirStat;
+  std::string dirLinkTarget              = std::move(snapshot->dirLinkTarget);
+  std::vector<VirtualMatch> matches =
+      gatherVirtualEntries(std::move(*snapshot), m_pattern);
 
   // logged once per scan, with the handle that the later lines of the scan name
   ulog::CallLogger(hookNameOf(query))
@@ -1291,15 +1489,28 @@ DirectoryScan::DirectoryScan(const DirectoryQuery& query, const DirectoryScan* r
                                                         : L"<queried handle>"))
       .addParam("numVirtualFiles", matches.size());
 
+  std::array<std::wstring_view, 2> synthDots{L".", L".."};
+  std::size_t synthDotCount = 2;
+  bool skipRegular          = false;
+  if (regularSource.isDotsOnly && !regularSource.handle.isValid()) {
+    synthDotCount = computeMatchingDots(m_pattern, synthDots);
+    if (synthDotCount == 0) {
+      skipRegular = true;
+    }
+  }
+
   // called during a query, by when m_virtual is set, and under m_mutex like every
   // other use of it
-  m_regular.emplace(
-      std::move(regularSource), m_pattern,
-      [this] {
-        return m_virtual.names();
-      },
-      query.isRestart());
-  m_virtual = VirtualEntryReader(matches, snapshot->statDirtyEpoch);
+  if (!skipRegular) {
+    m_regular.emplace(
+        std::move(regularSource), m_pattern,
+        [this] {
+          return m_virtual.names();
+        },
+        query.isRestart(), dirStat, std::move(dirLinkTarget), snapshotDirtyEpoch,
+        synthDots, synthDotCount);
+  }
+  m_virtual = VirtualEntryReader(std::move(matches), snapshotDirtyEpoch);
 }
 
 NTSTATUS queryNative(const DirectoryQuery& query)
@@ -1418,6 +1629,17 @@ NTSTATUS DirectoryScan::fill(const DirectoryQuery& query, DirectoryOutput& outpu
           "failed to read the entries on disk for handle {0:#x}: {1:#x}",
           reinterpret_cast<std::uintptr_t>(query.handle),
           static_cast<uint32_t>(status));
+    }
+    if (status == STATUS_SUCCESS && m_regular->isDone()) {
+      m_regular.reset();
+      if (!output.isSatisfied()) {
+        const NTSTATUS vStatus = m_virtual.fill(query, output);
+        if (vStatus == STATUS_NO_MORE_FILES && !output.isEmpty()) {
+          return STATUS_SUCCESS;
+        }
+        return vStatus;
+      }
+      return STATUS_SUCCESS;
     }
     if (status != STATUS_NO_MORE_FILES) {
       return status;

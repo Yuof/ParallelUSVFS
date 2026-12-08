@@ -105,9 +105,10 @@ struct FastNtRerouteState
   wchar_t outWBuf[1024];
   UNICODE_STRING usOut{};
   OBJECT_ATTRIBUTES oaOut{};
-  NTSTATUS absentStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+  NTSTATUS absentStatus     = STATUS_OBJECT_NAME_NOT_FOUND;
   usvfs::CachedFileStat stat{};
-  bool hasStat = false;
+  bool hasStat              = false;
+  bool provablyOffMappedDrives = false;
 };
 
 FastNtRerouteResult tryFastNtReroute(POBJECT_ATTRIBUTES ObjectAttributes,
@@ -125,6 +126,7 @@ FastNtRerouteResult tryFastNtReroute(POBJECT_ATTRIBUTES ObjectAttributes,
 
   // Lock-free bypass for NT device paths (never mapped in VFS)
   if (VfsRootFilter::isDeviceNtPath(ObjectAttributes->ObjectName)) {
+    st.provablyOffMappedDrives = true;
     return FastNtRerouteResult::NotVirtual;
   }
 
@@ -132,9 +134,10 @@ FastNtRerouteResult tryFastNtReroute(POBJECT_ATTRIBUTES ObjectAttributes,
   {
     auto ctx = READ_CONTEXT();
     const std::uint64_t structEpoch = ctx->redirectionTable().structureEpoch();
-    VfsRootFilter::instance().ensureInitialized(ctx, structEpoch);
-    if (!VfsRootFilter::instance().couldMatchNtPath(ObjectAttributes->ObjectName,
-                                                    structEpoch)) {
+    const auto* rootSnap =
+        VfsRootFilter::instance().ensureInitialized(ctx, structEpoch);
+    if (!VfsRootFilter::instance().couldMatchNtPath(
+            ObjectAttributes->ObjectName, rootSnap, &st.provablyOffMappedDrives)) {
       return FastNtRerouteResult::NotVirtual;
     }
 
@@ -151,7 +154,11 @@ FastNtRerouteResult tryFastNtReroute(POBJECT_ATTRIBUTES ObjectAttributes,
     if (node.get() != nullptr &&
         (!node->data().linkTarget.empty() || node->isDirectory())) {
       if (fallbackOnDirectory && node->isDirectory()) {
-        return FastNtRerouteResult::Fallback;
+        bool parentPhys = false;
+        if (node->data().linkTarget.empty() ||
+            !PhysicalRootCache::instance().isKnownAbsent(ctx, lookupPath, parentPhys)) {
+          return FastNtRerouteResult::Fallback;
+        }
       }
       std::string_view target;
       std::string nodePathOwned;
@@ -740,7 +747,8 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
       }
       if (isWriteOpen) {
         notifyPathMutated(ctx.get(), redir.lookupPathUtf8,
-                          static_cast<LPCWSTR>(redir.path), redir.redirected, true);
+                          static_cast<LPCWSTR>(redir.path), redir.redirected, true, false,
+                          false);
       }
     }
     unique_ptr_deleter<OBJECT_ATTRIBUTES> adjustedAttributes =
@@ -751,10 +759,12 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
                        IoStatusBlock, ShareAccess, OpenOptions);
     POST_REALCALL
 
-    if (isWriteOpen) {
+    if (isWriteOpen && res >= 0) {
       auto ctx = READ_CONTEXT();
+      const bool mayChangeExistence = (OpenOptions & FILE_DELETE_ON_CLOSE) != 0;
       notifyPathMutated(ctx.get(), redir.lookupPathUtf8,
-                        static_cast<LPCWSTR>(redir.path), redir.redirected, true);
+                        static_cast<LPCWSTR>(redir.path), redir.redirected, true, false,
+                        mayChangeExistence);
     }
 
     if (redir.redirected) {
@@ -807,14 +817,16 @@ NTSTATUS WINAPI usvfs::hook_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAc
           eraseDirectoryScan(*FileHandle);
           destroyErasedDirectoryScans();
           const bool isNonDir = (OpenOptions & FILE_NON_DIRECTORY_FILE) != 0;
+          const bool isDir    = (OpenOptions & FILE_DIRECTORY_FILE) != 0;
           if (fr == FastNtRerouteResult::Redirected) {
-            if (isNonDir || GetFileType(*FileHandle) == FILE_TYPE_DISK) {
+            if (isNonDir || isDir || GetFileType(*FileHandle) == FILE_TYPE_DISK) {
               ntdllHandleTracker.insert(
                   *FileHandle,
                   UnicodeString(ObjectAttributes->ObjectName->Buffer,
                                 ObjectAttributes->ObjectName->Length / sizeof(WCHAR)));
             }
-          } else if (!isNonDir && GetFileType(*FileHandle) == FILE_TYPE_DISK) {
+          } else if (!isNonDir && !st.provablyOffMappedDrives &&
+                     (isDir || GetFileType(*FileHandle) == FILE_TYPE_DISK)) {
             ntdllHandleTracker.insert(
                 *FileHandle,
                 UnicodeString(ObjectAttributes->ObjectName->Buffer,
@@ -936,7 +948,7 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     if (!isReadOnlyOpen) {
       notifyPathMutated(ctx.get(), rerouter.realPathUtf8(),
                         rerouter.fileName() ? rerouter.fileName() : inPathW,
-                        rerouter.wasRerouted(), true);
+                        rerouter.wasRerouted(), true, false, false);
       StatDirtyCache::instance().markDirtyW(inPathW);
     }
   }
@@ -975,11 +987,13 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     if (res == STATUS_SUCCESS && rerouter.newReroute()) {
       rerouter.insertMapping(WRITE_CONTEXT());
     }
-    if (!isReadOnlyOpen) {
+    if (!isReadOnlyOpen && res >= 0) {
       auto ctx = READ_CONTEXT();
+      const bool mayChangeExistence =
+          (CreateDisposition != FILE_OPEN) || ((CreateOptions & FILE_DELETE_ON_CLOSE) != 0);
       notifyPathMutated(ctx.get(), rerouter.realPathUtf8(),
                         rerouter.fileName() ? rerouter.fileName() : inPathW,
-                        rerouter.wasRerouted(), true);
+                        rerouter.wasRerouted(), true, false, mayChangeExistence);
     }
 
     if (rerouter.wasRerouted() || rerouter.changedError() ||
@@ -1046,14 +1060,16 @@ NTSTATUS WINAPI usvfs::hook_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK Desired
         eraseDirectoryScan(*FileHandle);
         destroyErasedDirectoryScans();
         const bool isNonDir = (CreateOptions & FILE_NON_DIRECTORY_FILE) != 0;
+        const bool isDir    = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
         if (fr == FastNtRerouteResult::Redirected) {
-          if (isNonDir || GetFileType(*FileHandle) == FILE_TYPE_DISK) {
+          if (isNonDir || isDir || GetFileType(*FileHandle) == FILE_TYPE_DISK) {
             ntdllHandleTracker.insert(
                 *FileHandle,
                 UnicodeString(ObjectAttributes->ObjectName->Buffer,
                               ObjectAttributes->ObjectName->Length / sizeof(WCHAR)));
           }
-        } else if (!isNonDir && GetFileType(*FileHandle) == FILE_TYPE_DISK) {
+        } else if (!isNonDir && !st.provablyOffMappedDrives &&
+                   (isDir || GetFileType(*FileHandle) == FILE_TYPE_DISK)) {
           ntdllHandleTracker.insert(
               *FileHandle,
               UnicodeString(ObjectAttributes->ObjectName->Buffer,

@@ -91,11 +91,42 @@ inline std::string toLowerAsciiString(std::string_view s)
 
 inline std::wstring toLowerWideString(std::wstring_view s)
 {
-  std::wstring out(s.begin(), s.end());
-  if (!out.empty()) {
+  std::wstring out(s.size(), L'\0');
+  bool hasNonAscii = false;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    const wchar_t c = s[i];
+    if (c > 0x7F) {
+      hasNonAscii = true;
+      out[i]      = c;
+    } else if (c >= L'A' && c <= L'Z') {
+      out[i] = static_cast<wchar_t>(c + (L'a' - L'A'));
+    } else {
+      out[i] = c;
+    }
+  }
+  if (hasNonAscii) {
     ::CharLowerBuffW(out.data(), static_cast<DWORD>(out.size()));
   }
   return out;
+}
+
+inline bool eqWideToLowerAsciiOrFallback(std::wstring_view raw,
+                                         std::wstring_view alreadyLower)
+{
+  if (raw.size() != alreadyLower.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    const wchar_t c = raw[i];
+    if (c > 0x7F) {
+      return toLowerWideString(raw) == alreadyLower;
+    }
+    const wchar_t lo = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + (L'a' - L'A')) : c;
+    if (lo != alreadyLower[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 inline std::string wideToUtf8FastRuntime(const wchar_t* s, std::size_t wlen)
@@ -228,6 +259,117 @@ inline bool fastCanonicalizePathW(const wchar_t* inPath, std::wstring& outW,
     outUtf8 = wideToUtf8FastRuntime(outW.c_str(), outW.size());
   }
   return true;
+}
+
+// Normalizes a Win32 or NT path (\??\X:\..., \\?\X:\..., X:\..., .\..., etc.) to a
+// backslash-normalized UTF-8 string with ASCII letters lowercased (preserving UTF-8
+// bytes >= 0x80 verbatim, matching DirectoryTree::CILess).
+inline bool resolveNormalizedUtf8PathW(const wchar_t* pathW, std::string& outLowerUtf8,
+                                       bool& isDrivePath, bool& isDeviceOrPipe)
+{
+  outLowerUtf8.clear();
+  isDrivePath    = false;
+  isDeviceOrPipe = false;
+  if (!pathW || !pathW[0]) {
+    return false;
+  }
+  const wchar_t* p = pathW;
+  // NT \Device\... paths never refer to mapped drive paths
+  if ((p[0] == L'\\' || p[0] == L'/') && (p[1] == L'D' || p[1] == L'd') &&
+      (p[2] == L'E' || p[2] == L'e') && (p[3] == L'V' || p[3] == L'v') &&
+      (p[4] == L'I' || p[4] == L'i') && (p[5] == L'C' || p[5] == L'c') &&
+      (p[6] == L'E' || p[6] == L'e') && (p[7] == L'\\' || p[7] == L'/')) {
+    isDeviceOrPipe = true;
+    return true;
+  }
+  // Win32 \\.\... device/pipe paths (except \\.\X:\)
+  if (p[0] == L'\\' && p[1] == L'\\' && p[2] == L'.' && p[3] == L'\\') {
+    if (((p[4] >= L'A' && p[4] <= L'Z') || (p[4] >= L'a' && p[4] <= L'z')) &&
+        p[5] == L':' && (p[6] == L'\\' || p[6] == L'/')) {
+      p += 4;
+    } else {
+      isDeviceOrPipe = true;
+      return true;
+    }
+  }
+
+  auto normalizeAppend = [&](std::string_view sv) {
+    if (sv.size() >= 4 &&
+        ((sv[0] == '\\' && sv[1] == '?' && sv[2] == '?' && sv[3] == '\\') ||
+         (sv[0] == '\\' && sv[1] == '\\' && sv[2] == '?' && sv[3] == '\\'))) {
+      sv.remove_prefix(4);
+    }
+    outLowerUtf8.reserve(sv.size());
+    for (char ch : sv) {
+      unsigned char c = static_cast<unsigned char>(ch);
+      if (c == '/') {
+        c = '\\';
+      }
+      if (c == '\\' && !outLowerUtf8.empty() && outLowerUtf8.back() == '\\') {
+        continue;
+      }
+      outLowerUtf8.push_back(static_cast<char>(toLowerAsciiByte(c)));
+    }
+    while (outLowerUtf8.size() > 3 && outLowerUtf8.back() == '\\') {
+      outLowerUtf8.pop_back();
+    }
+    isDrivePath = (outLowerUtf8.size() >= 3 && outLowerUtf8[0] >= 'a' &&
+                   outLowerUtf8[0] <= 'z' && outLowerUtf8[1] == ':' &&
+                   outLowerUtf8[2] == '\\');
+  };
+
+  std::wstring tmpW;
+  std::string tmpU8;
+  if (fastCanonicalizePathW(p, tmpW, tmpU8)) {
+    normalizeAppend(tmpU8);
+    return !outLowerUtf8.empty();
+  }
+
+  // Strip \??\ or \\?\ prefix before GetFullPathNameW
+  if ((p[0] == L'\\' && p[1] == L'?' && p[2] == L'?' && p[3] == L'\\') ||
+      (p[0] == L'\\' && p[1] == L'\\' && p[2] == L'?' && p[3] == L'\\')) {
+    p += 4;
+    if ((p[0] == L'U' || p[0] == L'u') && (p[1] == L'N' || p[1] == L'n') &&
+        (p[2] == L'C' || p[2] == L'c') && p[3] == L'\\') {
+      isDrivePath = false;
+      return true;
+    }
+    if (!(((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
+          p[1] == L':')) {
+      isDeviceOrPipe = true;
+      return true;
+    }
+  }
+
+  // UNC path \\server\share\...
+  if (p[0] == L'\\' && p[1] == L'\\' && p[2] != L'?' && p[2] != L'.') {
+    isDrivePath = false;
+    return true;
+  }
+
+  WCHAR stackBuf[MAX_PATH * 4];
+  std::wstring heapBuf;
+  const wchar_t* fullPtr = stackBuf;
+  DWORD nFull = ::GetFullPathNameW(p, static_cast<DWORD>(std::size(stackBuf)),
+                                   stackBuf, nullptr);
+  if (nFull == 0) {
+    return false;
+  }
+  if (nFull >= std::size(stackBuf)) {
+    heapBuf.resize(nFull + 1);
+    nFull = ::GetFullPathNameW(p, static_cast<DWORD>(heapBuf.size()), heapBuf.data(),
+                               nullptr);
+    if (nFull == 0 || nFull >= heapBuf.size()) {
+      return false;
+    }
+    fullPtr = heapBuf.c_str();
+  }
+  const std::string fullU8 = wideToUtf8FastRuntime(fullPtr, nFull);
+  if (fullU8.empty()) {
+    return false;
+  }
+  normalizeAppend(fullU8);
+  return !outLowerUtf8.empty();
 }
 
 struct TransparentStringHash
@@ -381,68 +523,60 @@ public:
            toLowerAsciiW(buf[6]) == L'e' && buf[7] == L'\\';
   }
 
-  void ensureInitialized(const HookContext::ConstPtr& ctx, std::uint64_t structureEpoch)
+  const Snapshot* ensureInitialized(const HookContext* ctx,
+                                    std::uint64_t structureEpoch)
   {
-    if (isFastRuntimeDisabled()) {
-      return;
+    if (isFastRuntimeDisabled() || !ctx) {
+      return nullptr;
     }
     const std::uint64_t gen = HookContext::generation();
-    {
-      std::shared_lock lk(m_snapMutex);
-      if (m_snap && m_snap->gen == gen && m_snap->structureEpoch == structureEpoch) {
-        return;
-      }
+    const Snapshot* cur     = m_current.load(std::memory_order_acquire);
+    if (cur && cur->gen == gen && cur->structureEpoch == structureEpoch) {
+      return cur;
     }
-    auto next            = std::make_shared<Snapshot>();
+    auto next            = std::make_unique<Snapshot>();
     next->gen            = gen;
     next->structureEpoch = structureEpoch;
     collectMappedRoots(ctx->redirectionTable().get(), L"", *next);
-    std::unique_lock lk(m_snapMutex);
-    if (m_snap && m_snap->gen == gen && m_snap->structureEpoch == structureEpoch) {
-      return;
+    std::lock_guard<std::mutex> lk(m_buildMutex);
+    cur = m_current.load(std::memory_order_relaxed);
+    if (cur && cur->gen == gen && cur->structureEpoch == structureEpoch) {
+      return cur;
     }
-    m_snap = std::move(next);
+    const Snapshot* raw = next.get();
+    m_history.push_back(std::move(next));
+    m_current.store(raw, std::memory_order_release);
+    return raw;
   }
 
-  // Returns false ONLY when ntPath is provably outside every mapped VFS root and not
-  // an ancestor of any mapped VFS root for the given (generation, structureEpoch).
-  bool couldMatchNtPath(const UNICODE_STRING* objName,
-                        std::uint64_t structureEpoch) const noexcept
+  const Snapshot* ensureInitialized(const HookContext::ConstPtr& ctx,
+                                    std::uint64_t structureEpoch)
   {
-    if (isFastRuntimeDisabled() || !objName || !objName->Buffer) {
+    return ensureInitialized(ctx.get(), structureEpoch);
+  }
+
+  static bool matchNormalizedWidePath(const wchar_t* p, std::size_t n,
+                                      const Snapshot* s,
+                                      bool* outOffMappedDrives = nullptr) noexcept
+  {
+    if (outOffMappedDrives) {
+      *outOffMappedDrives = false;
+    }
+    if (!s || s->rootsLower.empty() || s->hasNonAsciiRoot) {
       return true;
     }
-    if (isDeviceNtPath(objName)) {
-      return false;
-    }
-    std::shared_ptr<const Snapshot> s;
-    {
-      std::shared_lock lk(m_snapMutex);
-      s = m_snap;
-    }
-    if (!s || s->gen != HookContext::generation() ||
-        s->structureEpoch != structureEpoch || s->rootsLower.empty() ||
-        s->hasNonAsciiRoot) {
+    if (n < 2 || p[1] != L':') {
       return true;
     }
-    const std::size_t wlen = objName->Length / sizeof(WCHAR);
-    const wchar_t* buf     = objName->Buffer;
-    if (wlen < 6 ||
-        !(buf[0] == L'\\' && buf[1] == L'?' && buf[2] == L'?' && buf[3] == L'\\') ||
-        buf[5] != L':') {
-      return true;
-    }
-    const wchar_t dl = toLowerAsciiW(buf[4]);
+    const wchar_t dl = toLowerAsciiW(p[0]);
     if (dl < L'a' || dl > L'z') {
       return true;
     }
     if ((s->driveMask & (1u << static_cast<unsigned>(dl - L'a'))) == 0) {
+      if (outOffMappedDrives) {
+        *outOffMappedDrives = true;
+      }
       return false;
-    }
-    const wchar_t* p = buf + 4;
-    std::size_t n    = wlen - 4;
-    while (n > 0 && p[n - 1] == L'\0') {
-      --n;
     }
     // Conservatively bail on "..", 8.3 short names ('~'), or non-ASCII characters.
     for (std::size_t i = 0; i < n; ++i) {
@@ -491,6 +625,104 @@ public:
     return false;
   }
 
+  // Returns false ONLY when ntPath is provably outside every mapped VFS root and not
+  // an ancestor of any mapped VFS root for the given snapshot.
+  bool couldMatchNtPath(const UNICODE_STRING* objName, const Snapshot* s,
+                        bool* outOffMappedDrives = nullptr) const noexcept
+  {
+    if (outOffMappedDrives) {
+      *outOffMappedDrives = false;
+    }
+    if (isFastRuntimeDisabled() || !objName || !objName->Buffer) {
+      return true;
+    }
+    if (isDeviceNtPath(objName)) {
+      if (outOffMappedDrives) {
+        *outOffMappedDrives = true;
+      }
+      return false;
+    }
+    if (!s || s->rootsLower.empty() || s->hasNonAsciiRoot) {
+      return true;
+    }
+    const std::size_t wlen = objName->Length / sizeof(WCHAR);
+    const wchar_t* buf     = objName->Buffer;
+    if (wlen < 6 ||
+        !(buf[0] == L'\\' && buf[1] == L'?' && buf[2] == L'?' && buf[3] == L'\\') ||
+        buf[5] != L':') {
+      return true;
+    }
+    const wchar_t* p = buf + 4;
+    std::size_t n    = wlen - 4;
+    while (n > 0 && p[n - 1] == L'\0') {
+      --n;
+    }
+    return matchNormalizedWidePath(p, n, s, outOffMappedDrives);
+  }
+
+  bool couldMatchNtPath(const UNICODE_STRING* objName,
+                        std::uint64_t structureEpoch) const noexcept
+  {
+    const Snapshot* s = m_current.load(std::memory_order_acquire);
+    if (!s || s->gen != HookContext::generation() || s->structureEpoch != structureEpoch) {
+      return true;
+    }
+    return couldMatchNtPath(objName, s, nullptr);
+  }
+
+  // Lock-free, zero-allocation prefix check for Win32 paths (handles \\?\ and \??\).
+  bool couldMatchWin32PathW(const wchar_t* inPath, const Snapshot* s) const noexcept
+  {
+    if (isFastRuntimeDisabled() || !inPath || !inPath[0] || !s ||
+        s->rootsLower.empty() || s->hasNonAsciiRoot) {
+      return true;
+    }
+    const wchar_t* p = inPath;
+    if ((p[0] == L'\\' && p[1] == L'\\' && p[2] == L'?' && p[3] == L'\\') ||
+        (p[0] == L'\\' && p[1] == L'?' && p[2] == L'?' && p[3] == L'\\')) {
+      p += 4;
+    }
+    if (!p[0] || p[1] != L':' || (p[2] != L'\\' && p[2] != L'/' && p[2] != L'\0')) {
+      return true;  // relative, UNC, or drive-relative -> conservative fallback
+    }
+    return matchNormalizedWidePath(p, ::wcslen(p), s, nullptr);
+  }
+
+  bool couldMatchPathUtf8(std::string_view p, const Snapshot* s) const noexcept
+  {
+    if (isFastRuntimeDisabled() || p.empty() || !s || s->rootsLower.empty() ||
+        s->hasNonAsciiRoot) {
+      return true;
+    }
+    if (p.size() >= 4 &&
+        ((p[0] == '\\' && p[1] == '?' && p[2] == '?' && p[3] == '\\') ||
+         (p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\'))) {
+      p.remove_prefix(4);
+    }
+    if (p.size() < 2 || p[1] != ':') {
+      return true;
+    }
+    const unsigned char dl = toLowerAsciiByte(static_cast<unsigned char>(p[0]));
+    if (dl < 'a' || dl > 'z') {
+      return true;
+    }
+    if ((s->driveMask & (1u << static_cast<unsigned>(dl - 'a'))) == 0) {
+      return false;
+    }
+    if (p.size() >= 1024) {
+      return true;
+    }
+    wchar_t wbuf[1024];
+    for (std::size_t i = 0; i < p.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(p[i]);
+      if (c >= 0x80 || c == '~') {
+        return true;
+      }
+      wbuf[i] = static_cast<wchar_t>(c);
+    }
+    return matchNormalizedWidePath(wbuf, p.size(), s, nullptr);
+  }
+
 private:
   static void collectMappedRoots(const RedirectionTree::NodeT* node,
                                  const std::wstring& curPath, Snapshot& out)
@@ -530,8 +762,9 @@ private:
     }
   }
 
-  mutable std::shared_mutex m_snapMutex;
-  std::shared_ptr<const Snapshot> m_snap;
+  std::atomic<const Snapshot*> m_current{nullptr};
+  mutable std::mutex m_buildMutex;
+  std::vector<std::unique_ptr<Snapshot>> m_history;
 };
 
 // Physical snapshot of mapped destination roots (e.g. Data\) so negative loose-file
@@ -568,12 +801,33 @@ public:
     }
     const std::uint64_t gen   = HookContext::generation();
     const std::uint64_t epoch = ctx->redirectionTable().physRootEpoch();
-    if (m_initGen.load(std::memory_order_acquire) == gen) {
-      if (m_initEpoch.load(std::memory_order_acquire) != epoch) {
-        invalidateAll();
-      }
+    const bool sameGen        = (m_initGen.load(std::memory_order_acquire) == gen);
+    if (sameGen && m_initEpoch.load(std::memory_order_acquire) == epoch) {
       return;
     }
+    if (sameGen) {
+      // Another process bumped physRootEpoch. Re-scan up to kMaxRescans times (a 17-entry
+      // root takes ~0.1ms) instead of permanently disabling PhysicalRootCache.
+      if (m_rescanCount.load(std::memory_order_relaxed) >= kMaxRescans) {
+        invalidateAll();
+        return;
+      }
+    }
+    std::lock_guard<std::mutex> buildLk(m_buildMutex);
+    const std::uint64_t curEpoch = ctx->redirectionTable().physRootEpoch();
+    const bool curSameGen        = (m_initGen.load(std::memory_order_relaxed) == gen);
+    if (curSameGen && m_initEpoch.load(std::memory_order_relaxed) == curEpoch) {
+      return;
+    }
+    if (curSameGen) {
+      if (m_rescanCount.fetch_add(1, std::memory_order_relaxed) >= kMaxRescans) {
+        invalidateAll();
+        return;
+      }
+    } else {
+      m_rescanCount.store(0, std::memory_order_relaxed);
+    }
+
     // Collect FLAG_CREATETARGET directories under ctx, then scan disk outside m_mutex.
     std::vector<std::wstring> targetRoots;
     collectCreateTargets(ctx->redirectionTable().get(), L"", targetRoots);
@@ -615,17 +869,14 @@ public:
     }
 
     std::unique_lock lk(m_mutex);
-    if (m_initGen.load(std::memory_order_relaxed) == gen) {
-      return;
-    }
     m_roots = std::move(builtRoots);
     // If another process bumped physRootEpoch while we scanned, mark roots dirty.
-    if (ctx->redirectionTable().physRootEpoch() != epoch) {
+    if (ctx->redirectionTable().physRootEpoch() != curEpoch) {
       for (auto& root : m_roots) {
         root.dirty.store(true, std::memory_order_release);
       }
     }
-    m_initEpoch.store(epoch, std::memory_order_release);
+    m_initEpoch.store(curEpoch, std::memory_order_release);
     m_initGen.store(gen, std::memory_order_release);
   }
 
@@ -647,7 +898,6 @@ public:
     ensureInitialized(ctx);
     const std::uint64_t epoch = ctx->redirectionTable().physRootEpoch();
     if (m_initEpoch.load(std::memory_order_acquire) != epoch) {
-      invalidateAll();
       return false;
     }
     std::shared_lock lk(m_mutex);
@@ -738,6 +988,174 @@ public:
     }
   }
 
+  // Checks if a non-rerouted physical write falls strictly under any FLAG_CREATETARGET
+  // root; if so, marks only the matching local root dirty and bumps physRootEpoch for
+  // cross-process visibility without invalidating unrelated roots (e.g. Stock Game\Data\)
+  // in the writing process. Writes outside FLAG_CREATETARGET roots (such as SKSE logs in
+  // Documents\My Games\Skyrim Special Edition\SKSE\) do not bump physRootEpoch at all.
+  void handlePhysicalWrite(const HookContext* ctx, std::string_view virtualPathUtf8,
+                           const wchar_t* physicalPathW)
+  {
+    if (!ctx) {
+      if (physicalPathW && physicalPathW[0]) {
+        invalidateIfUnder(physicalPathW);
+      }
+      return;
+    }
+
+    // Build/refresh lightweight list of FLAG_CREATETARGET prefixes (typically 1-2 paths).
+    const std::uint64_t gen         = HookContext::generation();
+    const std::uint64_t structEpoch = ctx->redirectionTable().structureEpoch();
+    std::shared_ptr<const CreateTargetPrefixes> prefixes;
+    {
+      std::shared_lock lk(m_ctMutex);
+      if (m_ctPrefixes && m_ctPrefixes->gen == gen &&
+          m_ctPrefixes->structureEpoch == structEpoch) {
+        prefixes = m_ctPrefixes;
+      }
+    }
+    if (!prefixes) {
+      auto built            = std::make_shared<CreateTargetPrefixes>();
+      built->gen            = gen;
+      built->structureEpoch = structEpoch;
+      std::vector<std::wstring> rawTargets;
+      collectCreateTargets(ctx->redirectionTable().get(), L"", rawTargets);
+      for (auto& rootW : rawTargets) {
+        while (rootW.size() > 3 && (rootW.back() == L'\\' || rootW.back() == L'/')) {
+          rootW.pop_back();
+        }
+        std::string u8 = wideToUtf8FastRuntime(rootW.c_str(), rootW.size());
+        if (u8.empty()) {
+          built->hasNonDriveTarget = true;
+          continue;
+        }
+        std::string low;
+        low.reserve(u8.size() + 1);
+        for (char ch : u8) {
+          unsigned char c = static_cast<unsigned char>(ch);
+          if (c == '/') {
+            c = '\\';
+          }
+          if (c == '\\' && !low.empty() && low.back() == '\\') {
+            continue;
+          }
+          low.push_back(static_cast<char>(toLowerAsciiByte(c)));
+        }
+        if (low.empty() || low.back() != '\\') {
+          low.push_back('\\');
+        }
+        if (low.size() >= 3 && low[0] >= 'a' && low[0] <= 'z' && low[1] == ':' &&
+            low[2] == '\\') {
+          built->driveMask |= (1u << static_cast<unsigned>(low[0] - 'a'));
+        } else {
+          built->hasNonDriveTarget = true;
+        }
+        built->prefixesLower.push_back(std::move(low));
+      }
+      std::unique_lock lk(m_ctMutex);
+      if (m_ctPrefixes && m_ctPrefixes->gen == gen &&
+          m_ctPrefixes->structureEpoch == structEpoch) {
+        prefixes = m_ctPrefixes;
+      } else {
+        m_ctPrefixes = built;
+        prefixes     = std::move(built);
+      }
+    }
+
+    if (prefixes->prefixesLower.empty() && !prefixes->hasNonDriveTarget) {
+      return;
+    }
+
+    // Normalize candidate path to lowercase-ASCII UTF-8.
+    std::string lower;
+    bool isDrivePath    = false;
+    bool isDeviceOrPipe = false;
+    bool resolved       = false;
+    if (!virtualPathUtf8.empty()) {
+      std::string_view sv = virtualPathUtf8;
+      if (sv.size() >= 4 &&
+          ((sv[0] == '\\' && sv[1] == '?' && sv[2] == '?' && sv[3] == '\\') ||
+           (sv[0] == '\\' && sv[1] == '\\' && sv[2] == '?' && sv[3] == '\\'))) {
+        sv.remove_prefix(4);
+      }
+      lower.reserve(sv.size());
+      for (char ch : sv) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (c == '/') {
+          c = '\\';
+        }
+        if (c == '\\' && !lower.empty() && lower.back() == '\\') {
+          continue;
+        }
+        lower.push_back(static_cast<char>(toLowerAsciiByte(c)));
+      }
+      while (lower.size() > 3 && lower.back() == '\\') {
+        lower.pop_back();
+      }
+      isDrivePath = (lower.size() >= 3 && lower[0] >= 'a' && lower[0] <= 'z' &&
+                     lower[1] == ':' && lower[2] == '\\');
+      resolved    = !lower.empty();
+    } else if (physicalPathW && physicalPathW[0]) {
+      resolved =
+          resolveNormalizedUtf8PathW(physicalPathW, lower, isDrivePath, isDeviceOrPipe);
+      if (resolved && isDeviceOrPipe) {
+        return;
+      }
+    }
+
+    bool underCreateTarget = false;
+    if (!resolved) {
+      underCreateTarget = true;  // conservative fallback only if resolution failed
+    } else if (!isDrivePath) {
+      underCreateTarget = prefixes->hasNonDriveTarget;
+    } else {
+      const unsigned driveIdx = static_cast<unsigned>(lower[0] - 'a');
+      if ((prefixes->driveMask & (1u << driveIdx)) == 0) {
+        return;  // off all create-target drives -> cannot affect PhysicalRootCache
+      }
+      if (lower.find('~') != std::string::npos) {
+        underCreateTarget = true;  // conservative fallback for 8.3 names on target drive
+      } else {
+        for (const auto& pref : prefixes->prefixesLower) {
+          if (lower.size() >= pref.size() &&
+              std::memcmp(lower.data(), pref.data(), pref.size()) == 0) {
+            underCreateTarget = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!underCreateTarget) {
+      return;
+    }
+
+    // Mutated path is strictly inside a FLAG_CREATETARGET root: invalidate only the
+    // matching local root and advance our local epoch alongside the SHM epoch so other
+    // processes rescan while our own unrelated roots (e.g. Stock Game\Data\) stay valid.
+    if (auto log = spdlog::get("usvfs")) {
+      if (m_loggedInvalidations.fetch_add(1, std::memory_order_relaxed) < 5) {
+        log->info("fast runtime: physical root invalidated by write '{}'",
+                  !lower.empty()
+                      ? lower
+                      : (physicalPathW ? wideToUtf8FastRuntime(physicalPathW, ::wcslen(physicalPathW))
+                                       : std::string("<unknown>")));
+      }
+    }
+    if (!lower.empty()) {
+      invalidateIfUnderUtf8(lower);
+    } else if (physicalPathW && physicalPathW[0]) {
+      invalidateIfUnder(physicalPathW);
+    } else {
+      invalidateAll();
+    }
+    std::uint64_t expectedEpoch = ctx->redirectionTable().physRootEpoch();
+    ctx->redirectionTable().bumpPhysRootEpoch();
+    m_initEpoch.compare_exchange_strong(expectedEpoch, expectedEpoch + 1,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire);
+  }
+
   void invalidateAll()
   {
     if (m_initGen.load(std::memory_order_acquire) == 0) {
@@ -825,9 +1243,24 @@ private:
     ::FindClose(h);
   }
 
+  struct CreateTargetPrefixes
+  {
+    std::uint64_t gen            = 0;
+    std::uint64_t structureEpoch = 0;
+    std::uint32_t driveMask      = 0;
+    bool hasNonDriveTarget       = false;
+    std::vector<std::string> prefixesLower;
+  };
+
+  static constexpr std::uint32_t kMaxRescans = 8;
+  mutable std::mutex m_buildMutex;
+  mutable std::shared_mutex m_ctMutex;
+  std::shared_ptr<const CreateTargetPrefixes> m_ctPrefixes;
   mutable std::shared_mutex m_mutex;
   std::atomic<std::uint64_t> m_initGen{0};
   std::atomic<std::uint64_t> m_initEpoch{0};
+  std::atomic<std::uint32_t> m_rescanCount{0};
+  std::atomic<std::uint32_t> m_loggedInvalidations{0};
   std::vector<RootEntry> m_roots;
 };
 
@@ -869,6 +1302,35 @@ public:
            p[1] == L':' && (p[2] == L'\\' || p[2] == L'/');
   }
 
+  // Win32 GetPrivateProfileString resolves bare filenames (no '\' or '/') in C:\Windows\,
+  // whereas any path containing '\' or '/' (e.g. .\Skyrim.ini, .\Data\SKSE\...\foo.ini,
+  // or D:\...) resolves as a normal filesystem path.
+  static bool hasPathSeparatorA(LPCSTR p) noexcept
+  {
+    if (!p) {
+      return false;
+    }
+    for (; *p; ++p) {
+      if (*p == '\\' || *p == '/') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool hasPathSeparatorW(LPCWSTR p) noexcept
+  {
+    if (!p) {
+      return false;
+    }
+    for (; *p; ++p) {
+      if (*p == L'\\' || *p == L'/') {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void syncEpoch(std::uint64_t gen, std::uint64_t shmIniEpoch)
   {
     if (m_cachedGen.load(std::memory_order_acquire) == gen &&
@@ -887,6 +1349,12 @@ public:
     }
   }
 
+  void advanceEpochIfMatching(std::uint64_t prevEpoch, std::uint64_t newEpoch) noexcept
+  {
+    m_cachedEpoch.compare_exchange_strong(prevEpoch, newEpoch, std::memory_order_acq_rel,
+                                          std::memory_order_acquire);
+  }
+
   void invalidateAll()
   {
     std::unique_lock lk(m_mutex);
@@ -896,20 +1364,54 @@ public:
     m_localClearSeq.fetch_add(1, std::memory_order_release);
   }
 
-  void invalidatePath(const wchar_t* pathW)
+  // Surgical per-file invalidation: only evicts matching entries instead of wiping
+  // every cached INI file on unrelated log/cache writes. Returns true if an entry
+  // was evicted.
+  bool invalidatePath(const wchar_t* pathW)
   {
     if (!pathW || !pathW[0]) {
-      return;
+      return false;
     }
     if (m_entryCount.load(std::memory_order_acquire) == 0) {
-      m_localClearSeq.fetch_add(1, std::memory_order_release);
-      return;
+      return false;
+    }
+    const std::wstring keyPath = toLowerWideString(pathW);
+    if (keyPath.empty()) {
+      return false;
+    }
+    {
+      std::shared_lock lk(m_mutex);
+      bool found = (m_files.find(keyPath) != m_files.end());
+      if (!found) {
+        for (const auto& kv : m_rerouteCache) {
+          if (eqWideToLowerAsciiOrFallback(kv.second, keyPath) ||
+              eqWideToLowerAsciiOrFallback(kv.first, keyPath)) {
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        return false;
+      }
     }
     std::unique_lock lk(m_mutex);
-    m_files.clear();
-    m_rerouteCache.clear();
-    m_entryCount.store(0, std::memory_order_release);
-    m_localClearSeq.fetch_add(1, std::memory_order_release);
+    bool evicted = (m_files.erase(keyPath) > 0);
+    for (auto it = m_rerouteCache.begin(); it != m_rerouteCache.end();) {
+      if (eqWideToLowerAsciiOrFallback(it->second, keyPath) ||
+          eqWideToLowerAsciiOrFallback(it->first, keyPath)) {
+        it      = m_rerouteCache.erase(it);
+        evicted = true;
+      } else {
+        ++it;
+      }
+    }
+    if (evicted) {
+      m_entryCount.store(m_files.size() + m_rerouteCache.size(),
+                         std::memory_order_release);
+      m_localClearSeq.fetch_add(1, std::memory_order_release);
+    }
+    return evicted;
   }
 
   // Returns true if answered from cache (result written to outLen), false to fall back to Win32.
@@ -1177,18 +1679,16 @@ private:
 
   static void parseIniBuffer(const std::string& data, ParsedIni& out)
   {
-    // Bypass UTF-16 BOM or UTF-8 BOM or embedded NUL bytes
+    // Bypass UTF-16 BOM or embedded NUL bytes.
+    // Note: UTF-8 BOM (EF BB BF) is intentionally NOT bypassed: Win32
+    // GetPrivateProfileStringA/W treats those 3 bytes as regular ANSI bytes on line 1
+    // (so a line-1 "\xEF\xBB\xBF[Section]" is ignored, while subsequent sections parse
+    // normally), which matches this parser's line-by-line behavior identically.
     if (data.size() >= 2 &&
         ((static_cast<unsigned char>(data[0]) == 0xFF &&
           static_cast<unsigned char>(data[1]) == 0xFE) ||
          (static_cast<unsigned char>(data[0]) == 0xFE &&
           static_cast<unsigned char>(data[1]) == 0xFF))) {
-      out.bypass = true;
-      return;
-    }
-    if (data.size() >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
-        static_cast<unsigned char>(data[1]) == 0xBB &&
-        static_cast<unsigned char>(data[2]) == 0xBF) {
       out.bypass = true;
       return;
     }
@@ -1306,7 +1806,15 @@ public:
       m_dirtyCount.fetch_add(1, std::memory_order_release);
       return;
     }
-    if (m_dirty.emplace(std::move(key)).second) {
+    if (m_dirty.emplace(key).second) {
+      std::size_t w1 = 0, w2 = 0;
+      std::uint64_t m1 = 0, m2 = 0;
+      if (bloomBitsFromUtf8(key, w1, m1, w2, m2)) {
+        m_bloom[w1].fetch_or(m1, std::memory_order_release);
+        m_bloom[w2].fetch_or(m2, std::memory_order_release);
+      } else {
+        m_hasUnbloomedDirty.store(true, std::memory_order_release);
+      }
       m_dirtyCount.fetch_add(1, std::memory_order_release);
     }
   }
@@ -1327,6 +1835,16 @@ public:
     }
     if (m_dirtyCount.load(std::memory_order_acquire) == 0 || path.empty()) {
       return false;
+    }
+    if (!m_hasUnbloomedDirty.load(std::memory_order_acquire)) {
+      std::size_t w1 = 0, w2 = 0;
+      std::uint64_t m1 = 0, m2 = 0;
+      if (bloomBitsFromUtf8(path, w1, m1, w2, m2)) {
+        if ((m_bloom[w1].load(std::memory_order_acquire) & m1) == 0 ||
+            (m_bloom[w2].load(std::memory_order_acquire) & m2) == 0) {
+          return false;
+        }
+      }
     }
     char stackBuf[1024];
     std::size_t n = 0;
@@ -1349,6 +1867,16 @@ public:
     if (m_dirtyCount.load(std::memory_order_acquire) == 0 || !path || !path[0]) {
       return false;
     }
+    if (!m_hasUnbloomedDirty.load(std::memory_order_acquire)) {
+      std::size_t w1 = 0, w2 = 0;
+      std::uint64_t m1 = 0, m2 = 0;
+      if (bloomBitsFromW(path, w1, m1, w2, m2)) {
+        if ((m_bloom[w1].load(std::memory_order_acquire) & m1) == 0 ||
+            (m_bloom[w2].load(std::memory_order_acquire) & m2) == 0) {
+          return false;
+        }
+      }
+    }
     char stackBuf[1024];
     std::size_t n = 0;
     if (normalizeKeyWStack(path, stackBuf, sizeof(stackBuf), n)) {
@@ -1361,6 +1889,80 @@ public:
   }
 
 private:
+  static constexpr std::size_t kBloomWords = 32;
+  static constexpr std::size_t kBloomMask  = (kBloomWords * 64) - 1;
+
+  static void hashToBloom(std::uint64_t h, std::size_t& w1, std::uint64_t& m1,
+                          std::size_t& w2, std::uint64_t& m2) noexcept
+  {
+    const std::size_t b1 = static_cast<std::size_t>(h & kBloomMask);
+    const std::size_t b2 = static_cast<std::size_t>((h >> 32) & kBloomMask);
+    w1                   = b1 >> 6;
+    m1                   = 1ull << (b1 & 63u);
+    w2                   = b2 >> 6;
+    m2                   = 1ull << (b2 & 63u);
+  }
+
+  static bool bloomBitsFromUtf8(std::string_view p, std::size_t& w1, std::uint64_t& m1,
+                                std::size_t& w2, std::uint64_t& m2) noexcept
+  {
+    std::size_t end = p.size();
+    while (end > 3 && (p[end - 1] == '\\' || p[end - 1] == '/')) {
+      --end;
+    }
+    if (end <= 3) {
+      return false;
+    }
+    std::size_t start = end;
+    while (start > 0 && p[start - 1] != '\\' && p[start - 1] != '/') {
+      --start;
+    }
+    if (start == 0 || start == end) {
+      return false;
+    }
+    std::uint64_t h = 14695981039346656037ull;
+    for (std::size_t i = start; i < end; ++i) {
+      const unsigned char c = toLowerAsciiByte(static_cast<unsigned char>(p[i]));
+      h ^= c;
+      h *= 1099511628211ull;
+    }
+    hashToBloom(h, w1, m1, w2, m2);
+    return true;
+  }
+
+  static bool bloomBitsFromW(const wchar_t* p, std::size_t& w1, std::uint64_t& m1,
+                             std::size_t& w2, std::uint64_t& m2) noexcept
+  {
+    if (!p) {
+      return false;
+    }
+    std::size_t end = ::wcslen(p);
+    while (end > 3 && (p[end - 1] == L'\\' || p[end - 1] == L'/')) {
+      --end;
+    }
+    if (end <= 3) {
+      return false;
+    }
+    std::size_t start = end;
+    while (start > 0 && p[start - 1] != L'\\' && p[start - 1] != L'/') {
+      --start;
+    }
+    if (start == 0 || start == end) {
+      return false;
+    }
+    std::uint64_t h = 14695981039346656037ull;
+    for (std::size_t i = start; i < end; ++i) {
+      const wchar_t wc = p[i];
+      if (wc > 0x7F) {
+        return false;
+      }
+      const unsigned char c = toLowerAsciiByte(static_cast<unsigned char>(wc));
+      h ^= c;
+      h *= 1099511628211ull;
+    }
+    hashToBloom(h, w1, m1, w2, m2);
+    return true;
+  }
   static bool normalizeKeyUtf8Stack(std::string_view p, char* out, std::size_t cap,
                                     std::size_t& outLen) noexcept
   {
@@ -1444,23 +2046,34 @@ private:
   mutable std::shared_mutex m_mutex;
   std::atomic<std::uint64_t> m_dirtyCount{0};
   std::atomic<bool> m_overflowAllDirty{false};
+  std::atomic<bool> m_hasUnbloomedDirty{false};
+  std::atomic<std::uint64_t> m_bloom[kBloomWords]{};
   TransparentStringSet m_dirty;
 };
 
-// Prefix-free index of physical source roots mapped into the VFS (e.g. mod folders).
-// Used when a process mutates a non-rerouted physical path so writes directly into a
-// mapped mod source folder bump TreeMeta::physicalWriteStatEpoch without invalidating
-// stat caches on unrelated writes (game saves, logs, temp files).
+// Reverse mapping from physical source folders/files to virtual SHM paths.
+// When a process mutates a non-rerouted physical path inside a mapped source folder
+// (e.g. a mod folder or overwrite\), invalidates ONLY the matching SHM node's
+// CachedFileStat across all processes instead of globally disabling CachedFileStat
+// for the entire VFS.
 class MappedSourceRootFilter
 {
 public:
+  struct PrefixMapping
+  {
+    std::string srcPrefixLower;   // e.g. "d:\mods\moda\" (ends with '\')
+    std::string virtPrefixUtf8;   // e.g. "d:\game\data\" (ends with '\')
+  };
+
   struct Snapshot
   {
     std::uint64_t gen            = 0;
     std::uint64_t structureEpoch = 0;
     std::uint32_t driveMask      = 0;
-    bool hasNonAsciiRoot         = false;
-    std::vector<std::string> rootsLower;  // sorted, prefix-free, each ends with '\'
+    bool hasNonDriveRoot         = false;
+    std::vector<PrefixMapping> prefixMappings;  // sorted by srcPrefixLower
+    // Exact physicalFileLower -> virtual path(s) for renamed single-file links.
+    std::unordered_map<std::string, std::vector<std::string>> exactFileMap;
   };
 
   static MappedSourceRootFilter& instance()
@@ -1469,184 +2082,598 @@ public:
     return inst;
   }
 
-  bool couldBeMappedSource(const HookContext* ctx, const wchar_t* physicalPathW)
+  // Invalidates matching SHM node CachedFileStat(s) for physicalPathW.
+  // Sets invalidatedAnyNode = true if at least one SHM node was invalidated.
+  // Returns true if handled precisely (caller must NOT bump global physicalWriteStatEpoch).
+  // Returns false only on unresolvable fallback (e.g. unexpandable 8.3 name on a mapped drive).
+  bool invalidateMatchingNodes(const HookContext* ctx, const wchar_t* physicalPathW,
+                               bool& invalidatedAnyNode)
   {
+    invalidatedAnyNode = false;
     if (!ctx || !physicalPathW || !physicalPathW[0]) {
-      return false;
+      return true;
     }
+
+    // Resolve and filter device/pipe paths BEFORE building the snapshot.
+    std::string lower;
+    bool isDrivePath    = false;
+    bool isDeviceOrPipe = false;
+    const bool resolved =
+        resolveNormalizedUtf8PathW(physicalPathW, lower, isDrivePath, isDeviceOrPipe);
+    if (resolved && isDeviceOrPipe) {
+      return true;
+    }
+
     const std::uint64_t gen            = HookContext::generation();
     const std::uint64_t structureEpoch = ctx->redirectionTable().structureEpoch();
-    std::shared_ptr<const Snapshot> snap;
-    {
-      std::shared_lock lk(m_mutex);
-      if (m_snap && m_snap->gen == gen && m_snap->structureEpoch == structureEpoch) {
-        snap = m_snap;
+    const Snapshot* snap               = m_current.load(std::memory_order_acquire);
+    if (!snap || snap->gen != gen || snap->structureEpoch != structureEpoch) {
+      std::lock_guard<std::mutex> lk(m_buildMutex);
+      snap = m_current.load(std::memory_order_relaxed);
+      if (!snap || snap->gen != gen || snap->structureEpoch != structureEpoch) {
+        auto built            = std::make_unique<Snapshot>();
+        built->gen            = gen;
+        built->structureEpoch = structureEpoch;
+        built->prefixMappings.reserve(4096);
+        TransparentStringSet seenPairs;
+        seenPairs.reserve(8192);
+        RecentCache recent;
+        std::string virtBuf;
+        virtBuf.reserve(512);
+        collectMappings(ctx->redirectionTable().get(), virtBuf, *built, seenPairs,
+                        recent);
+        finalizeMappings(*built);
+        if (auto log = spdlog::get("usvfs")) {
+          log->info("fast runtime: mapped source filter ready ({} prefix mappings, {} "
+                    "exact files, driveMask={:#x}, nonDrive={})",
+                    built->prefixMappings.size(), built->exactFileMap.size(),
+                    built->driveMask, built->hasNonDriveRoot ? 1 : 0);
+        }
+        snap = built.get();
+        m_history.push_back(std::move(built));
+        m_current.store(snap, std::memory_order_release);
       }
     }
-    if (!snap) {
-      auto built            = std::make_shared<Snapshot>();
-      built->gen            = gen;
-      built->structureEpoch = structureEpoch;
-      collectSourceDirs(ctx->redirectionTable().get(), *built);
-      finalizeRoots(*built);
-      std::unique_lock lk(m_mutex);
-      if (m_snap && m_snap->gen == gen && m_snap->structureEpoch == structureEpoch) {
-        snap = m_snap;
+    if (snap->prefixMappings.empty() && snap->exactFileMap.empty() &&
+        !snap->hasNonDriveRoot) {
+      return true;
+    }
+    if (!resolved) {
+      return false;
+    }
+    if (!isDrivePath) {
+      return !snap->hasNonDriveRoot;
+    }
+    const unsigned driveIdx = static_cast<unsigned>(lower[0] - 'a');
+    if ((snap->driveMask & (1u << driveIdx)) == 0) {
+      return true;  // off all mapped source drives -> 0 nodes affected
+    }
+
+    // If an 8.3 short name appears on a mapped drive, try to expand it via GetLongPathNameW
+    // before falling back conservatively.
+    if (lower.find('~') != std::string::npos) {
+      WCHAR longBuf[MAX_PATH * 4];
+      DWORD nLong = 0;
+      {
+        FunctionGroupLock hookGuard(MutExHookGroup::ALL_GROUPS);
+        const wchar_t* p = physicalPathW;
+        if ((p[0] == L'\\' && p[1] == L'?' && p[2] == L'?' && p[3] == L'\\') ||
+            (p[0] == L'\\' && p[1] == L'\\' && p[2] == L'?' && p[3] == L'\\')) {
+          p += 4;
+        }
+        nLong = ::GetLongPathNameW(p, longBuf, static_cast<DWORD>(std::size(longBuf)));
+      }
+      if (nLong > 0 && nLong < std::size(longBuf)) {
+        std::string expanded;
+        bool expDrive  = false;
+        bool expDevice = false;
+        if (resolveNormalizedUtf8PathW(longBuf, expanded, expDrive, expDevice) &&
+            expDrive) {
+          lower = std::move(expanded);
+        }
       } else {
-        m_snap = built;
-        snap   = std::move(built);
+        return false;
       }
     }
-    if (snap->hasNonAsciiRoot) {
-      return true;
-    }
-    if (snap->rootsLower.empty()) {
-      return false;
-    }
-    std::wstring canonW;
-    std::string canonU8;
-    if (!fastCanonicalizePathW(physicalPathW, canonW, canonU8) ||
-        !isPureAscii(canonU8) || canonU8.size() < 3) {
-      return true;
-    }
-    const unsigned char d = toLowerAsciiByte(static_cast<unsigned char>(canonU8[0]));
-    if (d < 'a' || d > 'z') {
-      return true;
-    }
-    if ((snap->driveMask & (1u << static_cast<unsigned>(d - 'a'))) == 0) {
-      return false;
-    }
-    std::string lower = toLowerAsciiString(canonU8);
-    if (lower.back() != '\\') {
-      lower.push_back('\\');
-    }
-    auto it = std::upper_bound(snap->rootsLower.begin(), snap->rootsLower.end(), lower);
-    if (it != snap->rootsLower.begin()) {
-      --it;
-      if (lower.size() >= it->size() &&
-          std::memcmp(lower.data(), it->data(), it->size()) == 0) {
-        return true;
+
+    auto invalidateVirtNode = [&](std::string_view virtCandidate) {
+      if (auto node = ctx->redirectionTable()->findNodeView(virtCandidate)) {
+        node->mutableData().stat.invalidate();
+        invalidatedAnyNode = true;
+        return;
+      }
+      // Handle mixed-case non-ASCII filenames on Windows NTFS (where DirectoryTree
+      // compares UTF-8 bytes >= 0x80 verbatim while NTFS is Unicode case-insensitive).
+      if (!isPureAscii(virtCandidate)) {
+        const std::size_t slash = virtCandidate.rfind('\\');
+        if (slash != std::string_view::npos && slash >= 2 &&
+            slash + 1 < virtCandidate.size()) {
+          const std::string_view parentVirt = virtCandidate.substr(0, slash);
+          const std::string_view leafU8     = virtCandidate.substr(slash + 1);
+          if (auto parentNode = ctx->redirectionTable()->findNodeView(parentVirt)) {
+            const int wLen = ::MultiByteToWideChar(
+                CP_UTF8, 0, leafU8.data(), static_cast<int>(leafU8.size()), nullptr, 0);
+            if (wLen > 0) {
+              std::wstring leafW(static_cast<std::size_t>(wLen), L'\0');
+              ::MultiByteToWideChar(CP_UTF8, 0, leafU8.data(),
+                                    static_cast<int>(leafU8.size()), leafW.data(), wLen);
+              for (auto it = parentNode->filesBegin(); it != parentNode->filesEnd();
+                   ++it) {
+                const auto& child = it->second;
+                if (!child.get()) {
+                  continue;
+                }
+                const std::string& nm = child->name();
+                if (isPureAscii(nm)) {
+                  continue;
+                }
+                const int cwLen = ::MultiByteToWideChar(
+                    CP_UTF8, 0, nm.data(), static_cast<int>(nm.size()), nullptr, 0);
+                if (cwLen == wLen) {
+                  std::wstring childW(static_cast<std::size_t>(cwLen), L'\0');
+                  ::MultiByteToWideChar(CP_UTF8, 0, nm.data(),
+                                        static_cast<int>(nm.size()), childW.data(),
+                                        cwLen);
+                  if (::CompareStringOrdinal(leafW.c_str(), wLen, childW.c_str(), cwLen,
+                                             TRUE) == CSTR_EQUAL) {
+                    child->mutableData().stat.invalidate();
+                    invalidatedAnyNode = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+
+    // 1. Check exact single-file mappings (handles renamed file links like Skyrim.ini).
+    if (!snap->exactFileMap.empty()) {
+      auto eit = snap->exactFileMap.find(lower);
+      if (eit != snap->exactFileMap.end()) {
+        for (const auto& vPath : eit->second) {
+          invalidateVirtNode(vPath);
+        }
       }
     }
-    return false;
+
+    // 2. Check directory prefix mappings: find every mapping whose srcPrefixLower is a
+    // prefix of lower (or equal to lower + '\') and invalidate only the corresponding
+    // virtual node in SHM.
+    if (!snap->prefixMappings.empty()) {
+      std::string lowerWithSlash = lower;
+      if (lowerWithSlash.back() != '\\') {
+        lowerWithSlash.push_back('\\');
+      }
+      auto it = std::upper_bound(
+          snap->prefixMappings.begin(), snap->prefixMappings.end(), lowerWithSlash,
+          [](const std::string& val, const PrefixMapping& m) {
+            return val < m.srcPrefixLower;
+          });
+      while (it != snap->prefixMappings.begin()) {
+        --it;
+        const std::string& sp = it->srcPrefixLower;
+        if (lowerWithSlash.size() >= sp.size() &&
+            std::memcmp(lowerWithSlash.data(), sp.data(), sp.size()) == 0) {
+          std::string virtCandidate = it->virtPrefixUtf8;
+          if (lower.size() > sp.size()) {
+            virtCandidate.append(lower.data() + sp.size(), lower.size() - sp.size());
+          }
+          while (virtCandidate.size() > 3 && virtCandidate.back() == '\\') {
+            virtCandidate.pop_back();
+          }
+          invalidateVirtNode(virtCandidate);
+        } else {
+          if (sp.size() < 3 || lowerWithSlash.size() < 3 || sp[0] != lowerWithSlash[0]) {
+            break;
+          }
+          const std::size_t slash1 = lowerWithSlash.find('\\', 3);
+          if (slash1 != std::string::npos && sp.size() > slash1 &&
+              std::memcmp(sp.data(), lowerWithSlash.data(), slash1) != 0) {
+            break;
+          }
+        }
+      }
+    }
+    return true;
   }
 
 private:
-  static void collectSourceDirs(const RedirectionTree::NodeT* node, Snapshot& out)
+  struct RecentPair
+  {
+    std::string rawSrcPref;   // exact-case raw prefix ending with '\'
+    std::string rawVirtPref;  // exact-case virtual prefix ending with '\'
+  };
+
+  struct RecentCache
+  {
+    static constexpr std::size_t kSlots = 4;
+    RecentPair slots[kSlots];
+    std::size_t count = 0;
+    std::size_t next  = 0;
+
+    bool matches(std::string_view virtPath, std::string_view srcRaw) const noexcept
+    {
+      std::size_t sLen = srcRaw.size();
+      while (sLen > 3 && srcRaw[sLen - 1] == '\\') {
+        --sLen;
+      }
+      std::size_t vLen = virtPath.size();
+      while (vLen > 3 && virtPath[vLen - 1] == '\\') {
+        --vLen;
+      }
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto& r       = slots[i];
+        const std::size_t sp = r.rawSrcPref.size();
+        const std::size_t vp = r.rawVirtPref.size();
+        if (sLen > sp && vLen > vp && (sLen - sp) == (vLen - vp) &&
+            std::memcmp(srcRaw.data(), r.rawSrcPref.data(), sp) == 0 &&
+            std::memcmp(virtPath.data(), r.rawVirtPref.data(), vp) == 0 &&
+            std::memcmp(srcRaw.data() + sp, virtPath.data() + vp, sLen - sp) == 0) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void record(std::string_view rawSrcPref, std::string_view rawVirtPref)
+    {
+      RecentPair& dst = slots[next];
+      dst.rawSrcPref.assign(rawSrcPref.data(), rawSrcPref.size());
+      dst.rawVirtPref.assign(rawVirtPref.data(), rawVirtPref.size());
+      next = (next + 1) % kSlots;
+      if (count < kSlots) {
+        ++count;
+      }
+    }
+  };
+
+  static bool eqAsciiCI(std::string_view a, std::string_view b) noexcept
+  {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (toLowerAsciiByte(static_cast<unsigned char>(a[i])) !=
+          toLowerAsciiByte(static_cast<unsigned char>(b[i]))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static void recordNodeMapping(std::string_view virtPath, std::string_view srcRaw,
+                                Snapshot& out, TransparentStringSet& seenPairs,
+                                RecentCache& recent)
+  {
+    if (recent.matches(virtPath, srcRaw)) {
+      return;
+    }
+    const std::string_view origSrcRaw = srcRaw;
+    bool cleanRaw                     = true;
+    if (srcRaw.size() >= 4 &&
+        ((srcRaw[0] == '\\' && srcRaw[1] == '?' && srcRaw[2] == '?' &&
+          srcRaw[3] == '\\') ||
+         (srcRaw[0] == '\\' && srcRaw[1] == '\\' && srcRaw[2] == '?' &&
+          srcRaw[3] == '\\'))) {
+      srcRaw.remove_prefix(4);
+      cleanRaw = false;
+    }
+    if (srcRaw.size() < 3 || virtPath.size() < 3) {
+      return;
+    }
+
+    char srcStack[1024];
+    std::string srcHeap;
+    std::string_view sView;
+    if (srcRaw.size() + 2 < sizeof(srcStack)) {
+      std::size_t sLen = 0;
+      for (char ch : srcRaw) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (c == '/') {
+          c        = '\\';
+          cleanRaw = false;
+        }
+        if (c == '\\' && sLen > 0 && srcStack[sLen - 1] == '\\') {
+          cleanRaw = false;
+          continue;
+        }
+        srcStack[sLen++] = static_cast<char>(toLowerAsciiByte(c));
+      }
+      while (sLen > 3 && srcStack[sLen - 1] == '\\') {
+        --sLen;
+      }
+      sView = std::string_view(srcStack, sLen);
+    } else {
+      srcHeap.reserve(srcRaw.size());
+      for (char ch : srcRaw) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (c == '/') {
+          c        = '\\';
+          cleanRaw = false;
+        }
+        if (c == '\\' && !srcHeap.empty() && srcHeap.back() == '\\') {
+          cleanRaw = false;
+          continue;
+        }
+        srcHeap.push_back(static_cast<char>(toLowerAsciiByte(c)));
+      }
+      while (srcHeap.size() > 3 && srcHeap.back() == '\\') {
+        srcHeap.pop_back();
+      }
+      sView = srcHeap;
+    }
+
+    if (sView.size() < 3 || sView[1] != ':') {
+      if (sView.size() >= 2 && sView[0] == '\\' && sView[1] == '\\') {
+        out.hasNonDriveRoot = true;
+      }
+      return;
+    }
+    const unsigned char d = static_cast<unsigned char>(sView[0]);
+    if (d >= 'a' && d <= 'z') {
+      out.driveMask |= (1u << static_cast<unsigned>(d - 'a'));
+    } else {
+      out.hasNonDriveRoot = true;
+      return;
+    }
+
+    std::string_view vView = virtPath;
+    while (vView.size() > 3 && vView.back() == '\\') {
+      vView.remove_suffix(1);
+    }
+
+    // Strip matching trailing path components to collapse per-file mod entries into
+    // one (srcModRoot\ -> virtDataRoot\) mapping per mod.
+    std::size_t sEnd = sView.size();
+    std::size_t vEnd = vView.size();
+    bool strippedAny = false;
+    for (;;) {
+      const std::size_t sSlash = sView.rfind('\\', sEnd - 1);
+      const std::size_t vSlash = vView.rfind('\\', vEnd - 1);
+      if (sSlash == std::string_view::npos || vSlash == std::string_view::npos ||
+          sSlash < 2 || vSlash < 2) {
+        break;
+      }
+      const std::string_view sComp = sView.substr(sSlash + 1, sEnd - (sSlash + 1));
+      const std::string_view vComp = vView.substr(vSlash + 1, vEnd - (vSlash + 1));
+      if (!eqAsciiCI(sComp, vComp)) {
+        break;
+      }
+      sEnd        = sSlash;
+      vEnd        = vSlash;
+      strippedAny = true;
+    }
+
+    if (!strippedAny) {
+      auto& vec = out.exactFileMap[std::string(sView)];
+      std::string vStr(vView);
+      if (std::find(vec.begin(), vec.end(), vStr) == vec.end()) {
+        vec.push_back(std::move(vStr));
+      }
+      return;
+    }
+
+    if (cleanRaw && sEnd + 1 <= origSrcRaw.size() && vEnd + 1 <= virtPath.size() &&
+        origSrcRaw[sEnd] == '\\' && virtPath[vEnd] == '\\') {
+      recent.record(origSrcRaw.substr(0, sEnd + 1), virtPath.substr(0, vEnd + 1));
+    }
+
+    // Build pairKey on stack and probe transparent seenPairs BEFORE any heap allocation!
+    const std::size_t needPair = sEnd + 1 + 1 + vEnd + 1;
+    char pairStack[2048];
+    if (needPair <= sizeof(pairStack)) {
+      std::memcpy(pairStack, sView.data(), sEnd);
+      pairStack[sEnd]     = '\\';
+      pairStack[sEnd + 1] = '|';
+      for (std::size_t i = 0; i < vEnd; ++i) {
+        pairStack[sEnd + 2 + i] =
+            static_cast<char>(toLowerAsciiByte(static_cast<unsigned char>(vView[i])));
+      }
+      pairStack[sEnd + 2 + vEnd] = '\\';
+      const std::string_view pairView(pairStack, needPair);
+      if (seenPairs.find(pairView) != seenPairs.end()) {
+        return;  // already recorded -> ZERO heap allocations!
+      }
+      seenPairs.emplace(pairView);
+      out.prefixMappings.push_back(
+          {std::string(pairStack, sEnd + 1), std::string(pairStack + sEnd + 2, vEnd + 1)});
+      return;
+    }
+
+    std::string srcPref(sView.substr(0, sEnd));
+    srcPref.push_back('\\');
+    std::string virtPref;
+    virtPref.reserve(vEnd + 1);
+    for (std::size_t i = 0; i < vEnd; ++i) {
+      virtPref.push_back(
+          static_cast<char>(toLowerAsciiByte(static_cast<unsigned char>(vView[i]))));
+    }
+    virtPref.push_back('\\');
+
+    std::string pairKey;
+    pairKey.reserve(srcPref.size() + 1 + virtPref.size());
+    pairKey.append(srcPref);
+    pairKey.push_back('|');
+    pairKey.append(virtPref);
+    if (seenPairs.insert(std::move(pairKey)).second) {
+      out.prefixMappings.push_back({std::move(srcPref), std::move(virtPref)});
+    }
+  }
+
+  static void collectMappings(const RedirectionTree::NodeT* node, std::string& virtBuf,
+                              Snapshot& out, TransparentStringSet& seenPairs,
+                              RecentCache& recent)
   {
     if (!node) {
       return;
     }
     const auto& lt = node->data().linkTarget;
-    if (!lt.empty()) {
-      std::string_view sv(lt.c_str(), lt.size());
-      if (!isPureAscii(sv)) {
-        out.hasNonAsciiRoot = true;
-        return;
-      }
-      if (!node->isDirectory()) {
-        const std::size_t slash = sv.find_last_of("\\/");
-        if (slash != std::string_view::npos) {
-          sv = sv.substr(0, slash + 1);
-        }
-      }
-      if (!sv.empty()) {
-        std::string dirLower;
-        dirLower.reserve(sv.size() + 1);
-        for (char ch : sv) {
-          unsigned char c = static_cast<unsigned char>(ch);
-          if (c == '/')
-            c = '\\';
-          if (c == '\\' && !dirLower.empty() && dirLower.back() == '\\')
-            continue;
-          dirLower.push_back(static_cast<char>(toLowerAsciiByte(c)));
-        }
-        if (!dirLower.empty() && dirLower.back() != '\\') {
-          dirLower.push_back('\\');
-        }
-        if (dirLower.size() >= 3 && dirLower[1] == ':') {
-          out.rootsLower.push_back(std::move(dirLower));
-        }
-      }
+    if (!lt.empty() && !virtBuf.empty()) {
+      recordNodeMapping(virtBuf, std::string_view(lt.c_str(), lt.size()), out, seenPairs,
+                        recent);
     }
     for (auto it = node->filesBegin(); it != node->filesEnd(); ++it) {
       const RedirectionTree::NodeT* child = it->second.get().get();
-      if (child) {
-        collectSourceDirs(child, out);
-        if (out.hasNonAsciiRoot) {
-          return;
-        }
+      if (!child) {
+        continue;
       }
+      const std::size_t prevLen = virtBuf.size();
+      if (!virtBuf.empty()) {
+        virtBuf.push_back('\\');
+      }
+      virtBuf.append(child->name());
+      collectMappings(child, virtBuf, out, seenPairs, recent);
+      virtBuf.resize(prevLen);
     }
   }
 
-  static void finalizeRoots(Snapshot& out)
+  static void finalizeMappings(Snapshot& out)
   {
-    if (out.hasNonAsciiRoot || out.rootsLower.empty()) {
+    if (out.prefixMappings.empty()) {
       return;
     }
-    std::sort(out.rootsLower.begin(), out.rootsLower.end());
-    std::vector<std::string> minimal;
-    minimal.reserve(out.rootsLower.size());
-    for (auto& r : out.rootsLower) {
-      if (!minimal.empty()) {
-        const std::string& prev = minimal.back();
-        if (r.size() >= prev.size() &&
-            std::memcmp(r.data(), prev.data(), prev.size()) == 0) {
-          continue;
-        }
-      }
-      if (r.size() >= 2 && r[0] >= 'a' && r[0] <= 'z' && r[1] == ':') {
-        out.driveMask |= (1u << static_cast<unsigned>(r[0] - 'a'));
-      }
-      minimal.push_back(std::move(r));
-    }
-    out.rootsLower = std::move(minimal);
+    std::sort(out.prefixMappings.begin(), out.prefixMappings.end(),
+              [](const PrefixMapping& a, const PrefixMapping& b) {
+                if (a.srcPrefixLower != b.srcPrefixLower) {
+                  return a.srcPrefixLower < b.srcPrefixLower;
+                }
+                return a.virtPrefixUtf8 < b.virtPrefixUtf8;
+              });
   }
 
-  mutable std::shared_mutex m_mutex;
-  std::shared_ptr<const Snapshot> m_snap;
+  std::atomic<const Snapshot*> m_current{nullptr};
+  mutable std::mutex m_buildMutex;
+  std::vector<std::unique_ptr<Snapshot>> m_history;
 };
+
+inline bool isUnlikelyIniExtAscii(std::string_view p) noexcept
+{
+  const std::size_t dot = p.rfind('.');
+  if (dot == std::string_view::npos) {
+    return false;
+  }
+  const std::size_t slash = p.find_last_of("\\/");
+  if (slash != std::string_view::npos && dot < slash) {
+    return false;
+  }
+  const std::string_view ext = p.substr(dot + 1);
+  if (ext.empty() || ext.size() > 8) {
+    return false;
+  }
+  char low[8];
+  for (std::size_t i = 0; i < ext.size(); ++i) {
+    low[i] = static_cast<char>(toLowerAsciiByte(static_cast<unsigned char>(ext[i])));
+  }
+  const std::string_view e(low, ext.size());
+  return e == "log" || e == "ess" || e == "skse" || e == "bin" || e == "cache" ||
+         e == "tmp" || e == "dmp" || e == "db" || e == "sqlite" || e == "hkx" ||
+         e == "nif" || e == "dds" || e == "bsa" || e == "esp" || e == "esm" ||
+         e == "esl" || e == "dll" || e == "exe" || e == "pdb" || e == "toc" ||
+         e == "nvph" || e == "lock" || e == "pid";
+}
+
+inline bool isUnlikelyIniPath(std::string_view u8, const wchar_t* w) noexcept
+{
+  if (!u8.empty()) {
+    return isUnlikelyIniExtAscii(u8);
+  }
+  if (!w || !w[0]) {
+    return false;
+  }
+  const std::size_t len = ::wcslen(w);
+  std::size_t dot       = len;
+  for (std::size_t i = len; i > 0; --i) {
+    const wchar_t c = w[i - 1];
+    if (c == L'\\' || c == L'/') {
+      break;
+    }
+    if (c == L'.') {
+      dot = i - 1;
+      break;
+    }
+  }
+  if (dot >= len || len - dot - 1 > 8) {
+    return false;
+  }
+  char fake[10];
+  fake[0]                  = '.';
+  const std::size_t extLen = len - dot - 1;
+  for (std::size_t i = 0; i < extLen; ++i) {
+    const wchar_t c = w[dot + 1 + i];
+    if (c > 0x7F) {
+      return false;
+    }
+    fake[1 + i] = static_cast<char>(toLowerAsciiByte(static_cast<unsigned char>(c)));
+  }
+  return isUnlikelyIniExtAscii(std::string_view(fake, extLen + 1));
+}
 
 // Cross-process + process-local cache invalidation helper for any mutating file/dir operation.
 inline void notifyPathMutated(const HookContext* ctx,
                               std::string_view virtualPathUtf8,
                               const wchar_t* physicalPathW, bool wasRerouted,
-                              bool invalidateIni = true)
+                              bool invalidateIni = true, bool forceIniEpoch = false,
+                              bool mayChangeExistence = true)
 {
+  bool invalidatedVfsNode = wasRerouted;
   if (!virtualPathUtf8.empty()) {
     StatDirtyCache::instance().markDirtyUtf8(virtualPathUtf8);
     if (ctx) {
       if (auto node = ctx->redirectionTable()->findNodeView(virtualPathUtf8)) {
         node->mutableData().stat.invalidate();
+        invalidatedVfsNode = true;
       }
     }
   }
-  if (physicalPathW && physicalPathW[0]) {
-    StatDirtyCache::instance().markDirtyW(physicalPathW);
-    if (invalidateIni) {
-      FastIniCache::instance().invalidatePath(physicalPathW);
-    }
+  bool evictedLocalIni = false;
+  if (physicalPathW && physicalPathW[0] && invalidateIni) {
+    evictedLocalIni = FastIniCache::instance().invalidatePath(physicalPathW);
   }
   if (ctx) {
-    ctx->redirectionTable().bumpStatDirtyEpoch();
-    if (invalidateIni) {
+    if (invalidateIni &&
+        (forceIniEpoch || evictedLocalIni ||
+         !isUnlikelyIniPath(virtualPathUtf8, physicalPathW))) {
+      const std::uint64_t prevIniEpoch = ctx->redirectionTable().iniEpoch();
       ctx->redirectionTable().bumpIniEpoch();
+      FastIniCache::instance().advanceEpochIfMatching(prevIniEpoch, prevIniEpoch + 1);
     }
     if (!wasRerouted) {
-      if (!virtualPathUtf8.empty()) {
-        PhysicalRootCache::instance().invalidateIfUnderUtf8(virtualPathUtf8);
-      } else if (physicalPathW && physicalPathW[0]) {
-        PhysicalRootCache::instance().invalidateIfUnder(physicalPathW);
+      if (mayChangeExistence) {
+        PhysicalRootCache::instance().handlePhysicalWrite(ctx, virtualPathUtf8,
+                                                          physicalPathW);
       }
-      ctx->redirectionTable().bumpPhysRootEpoch();
-      if (physicalPathW && physicalPathW[0] &&
-          MappedSourceRootFilter::instance().couldBeMappedSource(ctx, physicalPathW)) {
-        ctx->redirectionTable().bumpPhysicalWriteStatEpoch();
+      if (physicalPathW && physicalPathW[0]) {
+        bool matchedMappedNode = false;
+        if (!MappedSourceRootFilter::instance().invalidateMatchingNodes(
+                ctx, physicalPathW, matchedMappedNode)) {
+          invalidatedVfsNode = true;
+          const bool wasZero = (ctx->redirectionTable().physicalWriteStatEpoch() == 0);
+          ctx->redirectionTable().bumpPhysicalWriteStatEpoch();
+          if (wasZero) {
+            if (auto log = spdlog::get("usvfs")) {
+              log->warn("fast runtime: physicalWriteStatEpoch bumped on fallback path '{}'",
+                        wideToUtf8FastRuntime(physicalPathW, ::wcslen(physicalPathW)));
+            }
+          }
+        } else if (matchedMappedNode) {
+          invalidatedVfsNode = true;
+        }
       }
     }
-  } else if (!wasRerouted && physicalPathW && physicalPathW[0]) {
-    PhysicalRootCache::instance().invalidateIfUnder(physicalPathW);
+    if (invalidatedVfsNode) {
+      if (physicalPathW && physicalPathW[0]) {
+        StatDirtyCache::instance().markDirtyW(physicalPathW);
+      }
+      ctx->redirectionTable().bumpStatDirtyEpoch();
+    }
+  } else {
+    if (physicalPathW && physicalPathW[0]) {
+      StatDirtyCache::instance().markDirtyW(physicalPathW);
+      if (!wasRerouted && mayChangeExistence) {
+        PhysicalRootCache::instance().invalidateIfUnder(physicalPathW);
+      }
+    }
   }
 }
 

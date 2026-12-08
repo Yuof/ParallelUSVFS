@@ -115,15 +115,21 @@ public:
   template <typename T>
   T& customData(DataIDT id) const
   {
-    auto iter = m_CustomData.find(id);
-    if (iter == m_CustomData.end()) {
-      iter = m_CustomData.insert(std::make_pair(id, T())).first;
+    ::AcquireSRWLockExclusive(&m_CustomDataLock);
+    try {
+      auto iter = m_CustomData.find(id);
+      if (iter == m_CustomData.end()) {
+        iter = m_CustomData.insert(std::make_pair(id, T())).first;
+      }
+      // std::map is supposed to not invalidate any iterators when elements are
+      // added so it should be safe to return a pointer here
+      T* res = boost::any_cast<T>(&iter->second);
+      ::ReleaseSRWLockExclusive(&m_CustomDataLock);
+      return *res;
+    } catch (...) {
+      ::ReleaseSRWLockExclusive(&m_CustomDataLock);
+      throw;
     }
-    // std::map is supposed to not invalidate any iterators when elements are
-    // added
-    // so it should be safe to return a pointer here
-    T* res = boost::any_cast<T>(&iter->second);
-    return *res;
   }
 
   void registerProcess(DWORD pid);
@@ -174,12 +180,14 @@ private:
 
   std::vector<std::future<int>> m_Futures;
 
+  mutable SRWLOCK m_CustomDataLock = SRWLOCK_INIT;
   mutable std::map<DataIDT, boost::any> m_CustomData;
 
   HMODULE m_DLLModule;
 
-  //  mutable std::recursive_mutex m_Mutex;
-  mutable RecursiveBenaphore m_Mutex;
+  // Concurrent many-reader single-writer lock for this process; per-thread re-entrancy
+  // is tracked via Win32 TLS in hookcontext.cpp.
+  mutable SRWLOCK m_Lock = SRWLOCK_INIT;
 };
 
 }  // namespace usvfs
