@@ -1590,6 +1590,293 @@ void installMo2FastDirRefresh(const std::uint8_t* base, std::size_t imgSz) noexc
   g_mo2FastDirActive.store(true, std::memory_order_release);
 }
 
+// ============================================================================
+// MO2 2.5.2 FastVersionInfoParse (uibase.dll!MOBase::VersionInfo::parse)
+// ============================================================================
+
+struct VersionInfoRaw
+{
+  std::int32_t m_Scheme;         // +0x00 (1=REGULAR, 2=DECIMALMARK, 3=NUMBERSANDLETTERS, 4=DATE, 5=LITERAL)
+  std::uint8_t m_Valid;          // +0x04
+  std::uint8_t m_Pad[3];         // +0x05
+  std::int32_t m_ReleaseType;    // +0x08 (4=RELEASE_FINAL)
+  std::int32_t m_Major;          // +0x0C
+  std::int32_t m_Minor;          // +0x10
+  std::int32_t m_SubMinor;       // +0x14
+  std::int32_t m_SubSubMinor;    // +0x18
+  std::int32_t m_DecimalPlaces;  // +0x1C
+  Qt6StringRaw m_Rest;           // +0x20
+};
+static_assert(sizeof(VersionInfoRaw) == 0x38, "MOBase::VersionInfo layout mismatch");
+
+using VersionInfoParseFn = void(__fastcall*)(VersionInfoRaw* self,
+                                             const Qt6StringRaw* versionString,
+                                             std::int32_t scheme, bool isRest);
+using Qt6StringClearFn   = void(__fastcall*)(Qt6StringRaw* str);
+
+VersionInfoParseFn o_VersionInfoParse = nullptr;
+Qt6StringClearFn g_qt6StringClear     = nullptr;
+Qt6StringDtorFn g_verQt6StringDtor    = nullptr;
+bool g_mo2FastVersionInstalled        = false;
+std::atomic<bool> g_mo2FastVersionActive{false};
+std::atomic<std::uint64_t> g_mo2FastVersionFast{0};
+std::atomic<std::uint64_t> g_mo2FastVersionFallback{0};
+std::atomic<std::uint64_t> g_mo2FastVersionChecks{0};
+std::atomic<std::uint64_t> g_mo2FastVersionMismatches{0};
+
+inline bool parseAsciiUInt32Group(const wchar_t*& p, const wchar_t* end,
+                                  std::int32_t& outVal, std::size_t& outLen,
+                                  wchar_t& outFirst) noexcept
+{
+  if (p >= end || *p < L'0' || *p > L'9') {
+    return false;
+  }
+  outFirst           = *p;
+  std::uint64_t acc  = 0;
+  std::size_t digits = 0;
+  while (p < end && *p >= L'0' && *p <= L'9') {
+    if (digits >= 9) {
+      return false;  // avoid int32 overflow edge cases -> delegate to original
+    }
+    acc = acc * 10u + static_cast<std::uint64_t>(*p - L'0');
+    ++digits;
+    ++p;
+  }
+  outVal = static_cast<std::int32_t>(acc);
+  outLen = digits;
+  return true;
+}
+
+bool tryFastParseVersionInfo(VersionInfoRaw* self, const Qt6StringRaw* versionString,
+                             std::int32_t scheme, bool isRest) noexcept
+{
+  if (!self || !versionString || versionString->size < 0 || versionString->size > 64) {
+    return false;
+  }
+
+  const std::int32_t initScheme = (scheme == 5 || scheme == 0) ? 1 : scheme;
+
+  if (versionString->size == 0) {
+    self->m_Valid       = 0;
+    self->m_Scheme      = initScheme;
+    self->m_ReleaseType = 4;
+    self->m_Major       = 0;
+    self->m_Minor       = 0;
+    self->m_SubMinor    = 0;
+    self->m_SubSubMinor = 0;
+    g_qt6StringClear(&self->m_Rest);
+    return true;
+  }
+
+  if (!versionString->ptr) {
+    return false;
+  }
+
+  const wchar_t* p   = versionString->ptr;
+  const wchar_t* end = p + versionString->size;
+
+  std::int32_t detectedScheme = initScheme;
+  if (!isRest && p < end) {
+    if (*p == L'f') {
+      detectedScheme = 2;
+      ++p;
+    } else if (*p == L'n') {
+      detectedScheme = 3;
+      ++p;
+    } else if (*p == L'd') {
+      detectedScheme = 4;
+      ++p;
+    }
+  }
+  std::int32_t outScheme = (scheme == 0) ? detectedScheme : initScheme;
+
+  if (p < end && (*p == L'v' || *p == L'V')) {
+    ++p;
+  }
+
+  std::int32_t g1 = 0, g2 = 0, g3 = 0, g4 = 0;
+  std::size_t g1Len = 0, g2Len = 0, g3Len = 0, g4Len = 0;
+  wchar_t g1First = 0, g2First = 0, g3First = 0, g4First = 0;
+  bool hasG2 = false, hasG3 = false, hasG4 = false;
+
+  if (!parseAsciiUInt32Group(p, end, g1, g1Len, g1First)) {
+    return false;
+  }
+  if (p < end && *p == L'.') {
+    ++p;
+    if (!parseAsciiUInt32Group(p, end, g2, g2Len, g2First)) {
+      return false;
+    }
+    hasG2 = true;
+    if (p < end && *p == L'.') {
+      ++p;
+      if (!parseAsciiUInt32Group(p, end, g3, g3Len, g3First)) {
+        return false;
+      }
+      hasG3 = true;
+      if (p < end && *p == L'.') {
+        ++p;
+        if (!parseAsciiUInt32Group(p, end, g4, g4Len, g4First)) {
+          return false;
+        }
+        hasG4 = true;
+      }
+    }
+  }
+
+  // Only fast-path strings completely consumed by ^(\d+)(\.(\d+))?(\.(\d+))?(\.(\d+))?
+  if (p != end) {
+    return false;
+  }
+
+  std::int32_t subMinor    = 0;
+  std::int32_t subSubMinor = 0;
+  std::int32_t decPlaces   = self->m_DecimalPlaces;
+
+  if (hasG3 && outScheme == 2) {
+    outScheme = 1;
+  }
+  if (hasG3 || outScheme != 2) {
+    subMinor    = hasG3 ? g3 : 0;
+    subSubMinor = hasG4 ? g4 : 0;
+  }
+  if (!hasG3 && hasG2 && g2Len > 1 && g2First == L'0') {
+    outScheme = 2;
+    decPlaces = static_cast<std::int32_t>(g2Len);
+  }
+  if (outScheme == 4 && g1 < 1900) {
+    outScheme = 1;
+  }
+
+  self->m_Scheme        = outScheme;
+  self->m_Valid         = 1;
+  self->m_ReleaseType   = 4;
+  self->m_Major         = g1;
+  self->m_Minor         = hasG2 ? g2 : 0;
+  self->m_SubMinor      = subMinor;
+  self->m_SubSubMinor   = subSubMinor;
+  self->m_DecimalPlaces = decPlaces;
+  g_qt6StringClear(&self->m_Rest);
+  return true;
+}
+
+void __fastcall FastMo2VersionInfoParse(VersionInfoRaw* self,
+                                        const Qt6StringRaw* versionString,
+                                        std::int32_t scheme, bool isRest)
+{
+  if (!g_mo2FastVersionActive.load(std::memory_order_acquire) || !self ||
+      !versionString) {
+    g_mo2FastVersionFallback.fetch_add(1, std::memory_order_relaxed);
+    o_VersionInfoParse(self, versionString, scheme, isRest);
+    return;
+  }
+
+  const std::int32_t origDecPlaces = self->m_DecimalPlaces;
+  if (!tryFastParseVersionInfo(self, versionString, scheme, isRest)) {
+    g_mo2FastVersionFallback.fetch_add(1, std::memory_order_relaxed);
+    o_VersionInfoParse(self, versionString, scheme, isRest);
+    return;
+  }
+
+  const std::uint64_t nFast =
+      g_mo2FastVersionFast.fetch_add(1, std::memory_order_relaxed) + 1;
+  if ((nFast <= 16 || (nFast & 511u) == 0) && g_verQt6StringDtor &&
+      !g_processDetaching.load(std::memory_order_acquire)) {
+    VersionInfoRaw truth{};
+    truth.m_DecimalPlaces = origDecPlaces;
+    o_VersionInfoParse(&truth, versionString, scheme, isRest);
+    g_mo2FastVersionChecks.fetch_add(1, std::memory_order_relaxed);
+    const bool match =
+        truth.m_Scheme == self->m_Scheme && truth.m_Valid == self->m_Valid &&
+        truth.m_ReleaseType == self->m_ReleaseType && truth.m_Major == self->m_Major &&
+        truth.m_Minor == self->m_Minor && truth.m_SubMinor == self->m_SubMinor &&
+        truth.m_SubSubMinor == self->m_SubSubMinor &&
+        truth.m_DecimalPlaces == self->m_DecimalPlaces &&
+        truth.m_Rest.size == self->m_Rest.size;
+    g_verQt6StringDtor(&truth.m_Rest);
+    if (!match) {
+      g_mo2FastVersionMismatches.fetch_add(1, std::memory_order_relaxed);
+      g_mo2FastVersionActive.store(false, std::memory_order_release);
+      self->m_DecimalPlaces = origDecPlaces;
+      o_VersionInfoParse(self, versionString, scheme, isRest);
+    }
+  }
+}
+
+void installMo2FastVersion() noexcept
+{
+  if (isEnvFlagSet(L"USVFS_NO_MO2_FAST_VERSION")) {
+    return;
+  }
+  HMODULE hUiBase = ::GetModuleHandleW(L"uibase.dll");
+  HMODULE hQtCore = ::GetModuleHandleW(L"Qt6Core.dll");
+  if (!hUiBase || !hQtCore) {
+    return;
+  }
+  const auto* uiBase              = reinterpret_cast<const std::uint8_t*>(hUiBase);
+  std::size_t uiSize              = 0;
+  std::uint32_t uiTimeDateStamp   = 0;
+  constexpr std::uint32_t kUiStamp = 0x66af3880u;
+  constexpr std::size_t kUiSize    = 0x10a000u;
+  if (!getPeIdentity(uiBase, uiSize, uiTimeDateStamp) || uiTimeDateStamp != kUiStamp ||
+      uiSize != kUiSize) {
+    return;
+  }
+
+  auto* parseAddr = reinterpret_cast<std::uint8_t*>(::GetProcAddress(
+      hUiBase, "?parse@VersionInfo@MOBase@@QEAAXAEBVQString@@W4VersionScheme@12@_N@Z"));
+  g_qt6StringClear = reinterpret_cast<Qt6StringClearFn>(
+      ::GetProcAddress(hQtCore, "?clear@QString@@QEAAXXZ"));
+  g_verQt6StringDtor = reinterpret_cast<Qt6StringDtorFn>(
+      ::GetProcAddress(hQtCore, "??1QString@@QEAA@XZ"));
+  if (!parseAddr || !g_qt6StringClear || !g_verQt6StringDtor) {
+    return;
+  }
+
+  static constexpr std::uint8_t kExpPrologue[14] = {
+      0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89,
+      0x74, 0x24, 0x20, 0x55, 0x57, 0x41, 0x54};
+  if (std::memcmp(parseAddr, kExpPrologue, sizeof(kExpPrologue)) != 0) {
+    return;
+  }
+  if (!pinSelfModuleOnce()) {
+    return;
+  }
+
+  auto* tramp = static_cast<std::uint8_t*>(
+      ::VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  if (!tramp) {
+    return;
+  }
+  std::memcpy(tramp, parseAddr, 14);
+  tramp[14] = 0xFF;
+  tramp[15] = 0x25;
+  std::memset(tramp + 16, 0, 4);
+  const auto retAddr = reinterpret_cast<std::uintptr_t>(parseAddr + 14);
+  std::memcpy(tramp + 20, &retAddr, 8);
+  DWORD trampOldProt = 0;
+  if (!::VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &trampOldProt)) {
+    ::VirtualFree(tramp, 0, MEM_RELEASE);
+    return;
+  }
+  ::FlushInstructionCache(::GetCurrentProcess(), tramp, 28);
+  o_VersionInfoParse = reinterpret_cast<VersionInfoParseFn>(tramp);
+
+  DWORD oldProt = 0;
+  if (!::VirtualProtect(parseAddr, 14, PAGE_EXECUTE_READWRITE, &oldProt)) {
+    return;
+  }
+  std::uint8_t jmp[14] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+  const auto fnAddr    = reinterpret_cast<std::uintptr_t>(&FastMo2VersionInfoParse);
+  std::memcpy(jmp + 6, &fnAddr, 8);
+  std::memcpy(parseAddr, jmp, sizeof(jmp));
+  ::VirtualProtect(parseAddr, 14, oldProt, &oldProt);
+  ::FlushInstructionCache(::GetCurrentProcess(), parseAddr, 14);
+
+  g_mo2FastVersionInstalled = true;
+  g_mo2FastVersionActive.store(true, std::memory_order_release);
+}
+
 void installMo2PollYield() noexcept
 {
   if (isMasterAccelDisabled() || isEnvFlagSet(L"USVFS_NO_MO2_POLL_YIELD")) {
@@ -1660,6 +1947,7 @@ void installMo2PollYield() noexcept
 
   installMo2FastMeta(base, imgSz, path, len);
   installMo2FastDirRefresh(base, imgSz);
+  installMo2FastVersion();
 }
 
 }  // namespace
@@ -1760,6 +2048,14 @@ void onBulkLinkFinished(std::uint64_t preScanHits, std::uint64_t preScanMisses,
               g_mo2FastDirMisses.load(std::memory_order_relaxed),
               g_mo2FastDirChecks.load(std::memory_order_relaxed),
               g_mo2FastDirMismatches.load(std::memory_order_relaxed));
+  }
+  if (g_mo2FastVersionInstalled && log) {
+    log->info("Mo2FastVersion (uibase!VersionInfo::parse): fast={}, fallback={}, "
+              "checks={}, MISMATCHES={}",
+              g_mo2FastVersionFast.load(std::memory_order_relaxed),
+              g_mo2FastVersionFallback.load(std::memory_order_relaxed),
+              g_mo2FastVersionChecks.load(std::memory_order_relaxed),
+              g_mo2FastVersionMismatches.load(std::memory_order_relaxed));
   }
 }
 
