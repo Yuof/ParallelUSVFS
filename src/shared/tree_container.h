@@ -391,14 +391,17 @@ public:
    **/
   template <typename T>
   typename TreeT::NodePtrT addFile(const fs::path& name, const T& data,
-                                   TreeFlags flags = 0, bool overwrite = true)
+                                   TreeFlags flags = 0, bool overwrite = true,
+                                   bool bumpEpoch = true)
   {
     for (;;) {
       DecomposablePath dp(name.string());
 
       try {
         auto r = addNode(m_TreeMeta->tree.get(), dp, data, overwrite, flags, allocator());
-        bumpStructureEpoch();
+        if (bumpEpoch) {
+          bumpStructureEpoch();
+        }
         return r;
       } catch (const bi::bad_alloc&) {
       }
@@ -419,7 +422,8 @@ public:
    **/
   template <typename T>
   typename TreeT::NodePtrT addDirectory(const fs::path& name, const T& data,
-                                        TreeFlags flags = 0, bool overwrite = true)
+                                        TreeFlags flags = 0, bool overwrite = true,
+                                        bool bumpEpoch = true)
   {
     for (;;) {
       DecomposablePath dp(name.string());
@@ -427,7 +431,9 @@ public:
       try {
         auto r = addNode(m_TreeMeta->tree.get(), dp, data, overwrite,
                          flags | FLAG_DIRECTORY, allocator());
-        bumpStructureEpoch();
+        if (bumpEpoch) {
+          bumpStructureEpoch();
+        }
         return r;
       } catch (const bi::bad_alloc&) {
       }

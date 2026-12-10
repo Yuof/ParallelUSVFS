@@ -191,9 +191,14 @@ public:
           "mapping file in vfs: {}, {}",
           shared::string_cast<std::string>(m_RealPath, shared::CodePage::UTF8),
           shared::string_cast<std::string>(m_FileName, shared::CodePage::UTF8));
+      // Runtime file creation inside an already-mapped create-target/mod folder never
+      // introduces a new top-level VFS root or CachedFileStat, so skip structureEpoch
+      // bump to avoid rebuilding root/source filters under write-heavy tools.
       m_FileNode = context->redirectionTable().addFile(
-          m_RealPath, RedirectionDataLocal(shared::string_cast<std::string>(
-                          m_FileName, shared::CodePage::UTF8)));
+          m_RealPath,
+          RedirectionDataLocal(
+              shared::string_cast<std::string>(m_FileName, shared::CodePage::UTF8)),
+          0, true, false);
 
       k32DeleteTracker.erase(m_RealPath);
     }
@@ -225,8 +230,9 @@ public:
 
     if (wasRerouted()) {
       if (m_FileNode.get()) {
+        // Removing a node cannot add a new mapped root or CachedFileStat; VfsRootFilter
+        // and MappedSourceRootFilter remain sound supersets without a structureEpoch bump.
         m_FileNode->removeFromTree();
-        writeContext->redirectionTable().bumpStructureEpoch();
       } else
         spdlog::get("usvfs")->warn("Node not removed: {}",
                                    shared::string_cast<std::string>(m_FileName));
@@ -347,7 +353,7 @@ public:
 
     context->redirectionTable().addDirectory(
         originalPath, RedirectionDataLocal(reroutedU8),
-        shared::FLAG_DIRECTORY | shared::FLAG_CREATETARGET);
+        shared::FLAG_DIRECTORY | shared::FLAG_CREATETARGET, true, false);
 
     fs::directory_iterator end_itr;
 
@@ -365,7 +371,7 @@ public:
             fileReroutedU8.c_str());
         context->redirectionTable().addFile(
             fs::path(originalPath / itr->path().filename()),
-            RedirectionDataLocal(fileReroutedU8));
+            RedirectionDataLocal(fileReroutedU8), 0, true, false);
       } else {
         addDirectoryMapping(context, originalPath / itr->path().filename(),
                             reroutedPath / itr->path().filename());
