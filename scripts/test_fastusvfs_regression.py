@@ -393,6 +393,16 @@ assert k32.WritePrivateProfileStringW('General', 'sKey1', 'updated_ini_val', ini
 assert qW(ini_ansi, 'General', 'sKey1', 'DEF')[1] == 'updated_ini_val', 'FastIniCache stale after WritePrivateProfileStringW!'
 assert qA(ini_ansi, 'General', 'sKey1', 'DEF')[1] == 'updated_ini_val', 'FastIniCache A stale!'
 
+# 4b. INI looked up before it exists, then created: later reads must see the new file
+for name, create in (
+    ('created_api.ini', lambda p: k32.WritePrivateProfileStringW('General', 'sKey', 'created', str(p))),
+    ('created_file.ini', lambda p: p.write_text('[General]\\nsKey=created\\n', encoding='ascii')),
+):
+    new_ini = data / 'SKSE' / 'Plugins' / name
+    assert qW(str(new_ini), 'General', 'sKey', 'DEF')[1] == 'DEF'
+    assert create(new_ini)
+    assert qW(str(new_ini), 'General', 'sKey', 'DEF')[1] == 'created', f'{{name}} still missing for INI reads after it was created!'
+
 # 5. In-place overwrite via CreateFileW (BodySlide/Nemesis pattern)
 target_nif = data / 'Meshes' / 'Armor' / 'Shared.nif'
 old_sz = target_nif.stat().st_size
