@@ -2636,7 +2636,11 @@ inline void notifyPathMutated(const HookContext* ctx,
          !isUnlikelyIniPath(virtualPathUtf8, physicalPathW))) {
       const std::uint64_t prevIniEpoch = ctx->redirectionTable().iniEpoch();
       ctx->redirectionTable().bumpIniEpoch();
-      FastIniCache::instance().advanceEpochIfMatching(prevIniEpoch, prevIniEpoch + 1);
+      // A file that was created, moved or deleted may resolve to another physical path
+      // now, which invalidatePath cannot tell from the new one: drop the whole cache then.
+      if (!mayChangeExistence) {
+        FastIniCache::instance().advanceEpochIfMatching(prevIniEpoch, prevIniEpoch + 1);
+      }
     }
     if (!wasRerouted) {
       if (mayChangeExistence) {
